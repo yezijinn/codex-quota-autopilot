@@ -1,0 +1,21 @@
+# 构建与调试产物
+*.exe
+*.pdb
+*.user
+*.suo
+*.aps
+*.log
+
+# 个人本地配置与文档（不提交到公开仓库）
+config.json
+continue.txt
+doc/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 图标预览与私钥（私钥不得提交到仓库）
+assets/icon_preview.png
+*.pfx
+*.snk
