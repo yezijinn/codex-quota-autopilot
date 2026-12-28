@@ -6,7 +6,8 @@
 *.aps
 *.log
 
-# 个人本地配置与文档（不提交到公开仓库）
+# 个人本地配置、协作规则与文档（不提交到公开仓库）
+AGENTS.md
 config.json
 continue.txt
 doc/
