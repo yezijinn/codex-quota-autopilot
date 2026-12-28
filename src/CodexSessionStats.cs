@@ -73,6 +73,145 @@ namespace CodexQuotaAutopilot
             if (!dirs.Contains(d)) dirs.Add(d);
         }
 
+        public static bool TryReadLatestActiveRateLimits(out TierData fiveHour, out TierData weekly, out string planLabel)
+        {
+            fiveHour = null;
+            weekly = null;
+            planLabel = null;
+            try
+            {
+                string sessionsRoot = Path.Combine(AppPaths.CodexDir, "sessions");
+                if (!Directory.Exists(sessionsRoot)) return false;
+
+                DateTime todayLocal = DateTime.Today;
+                DateTime todayUtc = DateTime.UtcNow.Date;
+                DateTime yesterdayUtc = todayUtc.AddDays(-1);
+                List<string> dirs = new List<string>();
+                AddDateDir(dirs, sessionsRoot, todayLocal);
+                AddDateDir(dirs, sessionsRoot, todayUtc);
+                AddDateDir(dirs, sessionsRoot, yesterdayUtc);
+
+                List<FileInfo> files = new List<FileInfo>();
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string dir in dirs)
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    string[] paths;
+                    try { paths = Directory.GetFiles(dir, "*.jsonl"); }
+                    catch { continue; }
+                    foreach (string p in paths)
+                    {
+                        if (!seen.Add(p)) continue;
+                        try { files.Add(new FileInfo(p)); } catch { }
+                    }
+                }
+                if (files.Count == 0) return false;
+                files.Sort(delegate(FileInfo a, FileInfo b) { return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc); });
+
+                long nowUnix = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+                int checkedCount = Math.Min(3, files.Count);
+                for (int i = 0; i < checkedCount; i++)
+                {
+                    string lastRlLine = ReadLastRateLimitLine(files[i].FullName);
+                    if (string.IsNullOrEmpty(lastRlLine)) continue;
+                    Dictionary<string, object> obj = JsonHelper.ParseObject(lastRlLine);
+                    Dictionary<string, object> payload = JsonHelper.GetDict(obj, "payload");
+                    Dictionary<string, object> rl = JsonHelper.GetDict(payload, "rate_limits");
+                    if (rl == null) continue;
+
+                    string planType = JsonHelper.GetString(rl, "plan_type");
+                    if (!string.IsNullOrEmpty(planType)) planLabel = CodexQuotaClient.MapPlanLabel(planType);
+
+                    Dictionary<string, object> primary = JsonHelper.GetDict(rl, "primary");
+                    Dictionary<string, object> secondary = JsonHelper.GetDict(rl, "secondary");
+                    Dictionary<string, object>[] windows = new Dictionary<string, object>[] { primary, secondary };
+                    TierData fh = null;
+                    TierData wk = null;
+                    foreach (Dictionary<string, object> w in windows)
+                    {
+                        if (w == null) continue;
+                        long mins = JsonHelper.GetLong(w, "window_minutes");
+                        TierData parsed = ParseSessionWindow(w, nowUnix);
+                        if (!parsed.HasData) continue;
+                        if (mins == 300 || (mins > 0 && mins <= 360)) fh = parsed;
+                        else if (mins >= 8640 && mins <= 11520) wk = parsed;
+                    }
+                    if (fh != null || wk != null)
+                    {
+                        fiveHour = fh;
+                        weekly = wk;
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static string ReadLastRateLimitLine(string path)
+        {
+            string last = null;
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    // 只读取文件末尾最多 512KB，极速且低开销
+                    if (fs.Length > 524288)
+                    {
+                        fs.Seek(-524288, SeekOrigin.End);
+                    }
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                    {
+                        string line;
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            if (line.IndexOf("\"rate_limits\"", StringComparison.Ordinal) >= 0
+                                && line.IndexOf("\"token_count\"", StringComparison.Ordinal) >= 0)
+                            {
+                                last = line;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return last;
+        }
+
+        private static TierData ParseSessionWindow(Dictionary<string, object> w, long nowUnix)
+        {
+            TierData t = new TierData();
+            long resetUnix = JsonHelper.GetLong(w, "resets_at");
+            if (resetUnix > 0 && resetUnix <= nowUnix)
+            {
+                t.HasData = true;
+                t.Used = 0;
+                t.Remaining = 100;
+                t.Exhausted = false;
+                t.ResetAt = null;
+                return t;
+            }
+            if (JsonHelper.HasKey(w, "used_percent"))
+            {
+                double used = JsonHelper.GetDouble(w, "used_percent");
+                if (used < 0) used = 0;
+                if (used > 100) used = 100;
+                t.Used = used;
+                t.Remaining = Math.Max(0, 100.0 - used);
+                t.HasData = true;
+                t.Exhausted = (used >= 99.9 || t.Remaining <= 0.1);
+            }
+            if (resetUnix > 0)
+            {
+                t.ResetAt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(resetUnix).ToLocalTime();
+            }
+            return t;
+        }
+
         private static void ScanFile(
             string path,
             DateTime todayLocal,

@@ -99,6 +99,7 @@ CodexQuotaAutopilot.exe --test-sound                    # 试听内置提示音
 
 - 账号 OAuth 凭据使用 Windows DPAPI（`DataProtectionScope.CurrentUser`）加密保存于 `%APPDATA%\CodexQuotaAutopilot\accounts.dat`，仅当前 Windows 用户可解密。
 - 所有网络请求仅直连 OpenAI 官方端点（`auth.openai.com`、`chatgpt.com/backend-api/wham/usage`），无任何第三方中转或遥测上报。
+- **防风控与多工具共存**：使用本工具时建议关闭 CC Switch（若检测到 `cc-switch` 进程正在运行，本工具会自动暂停后台令牌刷新以防双方同时轮换导致账号 401 失效）。单账号与跨账号刷新均已串行加锁，永久失效的账号会自动熔断停刷，请在 **设置 → 重新登录选中** 原位恢复。
 - 公开仓库已忽略 `*.exe`、`config.json`、`continue.txt`、`*.pfx`、`*.log` 与 `doc/`，避免误提交个人配置或凭据。
 
 ## 常见问题（FAQ）

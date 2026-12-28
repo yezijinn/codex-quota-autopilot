@@ -13,6 +13,8 @@ namespace CodexQuotaAutopilot
     internal sealed class CodexAccountStore
     {
         private readonly object syncLock = new object();
+        private readonly object refreshLocksGuard = new object();
+        private readonly Dictionary<string, object> refreshLocks = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         private readonly List<StoredAccount> accounts = new List<StoredAccount>();
         private bool loaded;
 
@@ -24,6 +26,45 @@ namespace CodexQuotaAutopilot
         private static long NowUnix()
         {
             return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        }
+
+        public static bool IsCcSwitchRunning()
+        {
+            Process[] ps = null;
+            try
+            {
+                ps = Process.GetProcessesByName("cc-switch");
+                return ps.Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (ps != null)
+                {
+                    foreach (Process p in ps)
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+            }
+        }
+
+        public object GetRefreshLock(string accountId)
+        {
+            string key = string.IsNullOrEmpty(accountId) ? "__global__" : accountId;
+            lock (refreshLocksGuard)
+            {
+                object lk;
+                if (!refreshLocks.TryGetValue(key, out lk))
+                {
+                    lk = new object();
+                    refreshLocks[key] = lk;
+                }
+                return lk;
+            }
         }
 
         public void EnsureLoaded()
@@ -52,15 +93,35 @@ namespace CodexQuotaAutopilot
             }
         }
 
-        public StoredAccount FindByEmail(string email)
+        public StoredAccount FindById(string accountId)
         {
-            if (string.IsNullOrEmpty(email)) return null;
+            if (string.IsNullOrEmpty(accountId)) return null;
             EnsureLoaded();
             lock (syncLock)
             {
                 foreach (StoredAccount a in accounts)
                 {
-                    if (string.Equals(a.Email, email, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(a.AccountId, accountId, StringComparison.OrdinalIgnoreCase))
+                        return Clone(a);
+                }
+                return null;
+            }
+        }
+
+        public StoredAccount FindByIdOrEmail(string idOrEmail)
+        {
+            if (string.IsNullOrEmpty(idOrEmail)) return null;
+            EnsureLoaded();
+            lock (syncLock)
+            {
+                foreach (StoredAccount a in accounts)
+                {
+                    if (string.Equals(a.AccountId, idOrEmail, StringComparison.OrdinalIgnoreCase))
+                        return Clone(a);
+                }
+                foreach (StoredAccount a in accounts)
+                {
+                    if (string.Equals(a.Email, idOrEmail, StringComparison.OrdinalIgnoreCase))
                         return Clone(a);
                 }
                 return null;
@@ -73,6 +134,96 @@ namespace CodexQuotaAutopilot
             lock (syncLock)
             {
                 SyncFromLiveAuthLocked();
+            }
+        }
+
+        public bool TryAdoptNewerLiveAuthForAccount(StoredAccount target, out StoredAccount updated)
+        {
+            updated = null;
+            if (target == null) return false;
+            EnsureLoaded();
+            lock (syncLock)
+            {
+                Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+                if (root == null) return false;
+                StoredAccount live = ParseAuthJson(root);
+                if (live == null || string.IsNullOrEmpty(live.Email)) return false;
+
+                int idx = accounts.FindIndex(a => string.Equals(a.AccountId, target.AccountId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) return false;
+                StoredAccount existing = accounts[idx];
+                if (!MatchesAccount(existing, live.Email, live.ChatGptAccountId)) return false;
+
+                DateTime liveRefresh = ParseIsoUtc(live.LastRefreshIso);
+                DateTime existingRefresh = ParseIsoUtc(existing.LastRefreshIso);
+                bool changed = false;
+
+                if (liveRefresh > existingRefresh && !string.IsNullOrEmpty(live.RefreshToken))
+                {
+                    if (live.RefreshToken != existing.RefreshToken)
+                    {
+                        existing.RefreshToken = live.RefreshToken;
+                        existing.NeedsReauth = false;
+                        existing.ReauthReason = null;
+                        changed = true;
+                    }
+                    if (!string.IsNullOrEmpty(live.AccessToken) && live.AccessToken != existing.AccessToken)
+                    {
+                        existing.AccessToken = live.AccessToken;
+                        existing.TokenExpiresUtcTicks = live.TokenExpiresUtcTicks;
+                        changed = true;
+                    }
+                    if (!string.IsNullOrEmpty(live.IdToken) && live.IdToken != existing.IdToken)
+                    {
+                        existing.IdToken = live.IdToken;
+                        changed = true;
+                    }
+                    if (!string.IsNullOrEmpty(live.LastRefreshIso))
+                    {
+                        existing.LastRefreshIso = live.LastRefreshIso;
+                        changed = true;
+                    }
+                }
+                if (changed) SaveLocked();
+                updated = Clone(existing);
+                return changed;
+            }
+        }
+
+        public StoredAccount TryAdoptDifferentLiveRefreshTokenOnReject(StoredAccount target, string rejectedRefreshToken)
+        {
+            if (target == null) return null;
+            EnsureLoaded();
+            lock (syncLock)
+            {
+                Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+                if (root == null) return null;
+                StoredAccount live = ParseAuthJson(root);
+                if (live == null || string.IsNullOrEmpty(live.RefreshToken)) return null;
+
+                int idx = accounts.FindIndex(a => string.Equals(a.AccountId, target.AccountId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) return null;
+                StoredAccount existing = accounts[idx];
+                if (!MatchesAccount(existing, live.Email, live.ChatGptAccountId)) return null;
+
+                if (string.Equals(live.RefreshToken.Trim(), (rejectedRefreshToken ?? "").Trim(), StringComparison.Ordinal))
+                    return null;
+
+                existing.RefreshToken = live.RefreshToken.Trim();
+                if (!string.IsNullOrEmpty(live.AccessToken))
+                {
+                    existing.AccessToken = live.AccessToken;
+                    existing.TokenExpiresUtcTicks = live.TokenExpiresUtcTicks;
+                }
+                if (!string.IsNullOrEmpty(live.IdToken)) existing.IdToken = live.IdToken;
+                DateTime nowUtc = DateTime.UtcNow;
+                DateTime liveRefresh = ParseIsoUtc(live.LastRefreshIso);
+                existing.LastRefreshIso = (liveRefresh > DateTime.MinValue ? liveRefresh : nowUtc)
+                    .ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture);
+                existing.NeedsReauth = false;
+                existing.ReauthReason = null;
+                SaveLocked();
+                return Clone(existing);
             }
         }
 
@@ -105,6 +256,137 @@ namespace CodexQuotaAutopilot
             }
         }
 
+        public string ReplaceAccountTokens(string targetAccountId, StoredAccount fresh)
+        {
+            if (string.IsNullOrEmpty(targetAccountId) || fresh == null) return "参数无效。";
+            EnsureLoaded();
+            lock (syncLock)
+            {
+                int idx = accounts.FindIndex(a => string.Equals(a.AccountId, targetAccountId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) return "未找到目标账号。";
+                StoredAccount existing = accounts[idx];
+                if (!string.IsNullOrEmpty(existing.Email) && !string.IsNullOrEmpty(fresh.Email)
+                    && !string.Equals(existing.Email, fresh.Email, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "重新登录的邮箱（" + fresh.Email + "）与目标账号（" + existing.Email + "）不一致，原账号保持不变。";
+                }
+                if (!string.IsNullOrEmpty(existing.ChatGptAccountId) && !string.IsNullOrEmpty(fresh.ChatGptAccountId)
+                    && !string.Equals(existing.ChatGptAccountId, fresh.ChatGptAccountId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return "重新登录的 Workspace 与目标账号不一致，原账号保持不变。";
+                }
+                existing.AccessToken = fresh.AccessToken;
+                existing.RefreshToken = fresh.RefreshToken;
+                if (!string.IsNullOrEmpty(fresh.IdToken)) existing.IdToken = fresh.IdToken;
+                if (!string.IsNullOrEmpty(fresh.ChatGptAccountId)) existing.ChatGptAccountId = fresh.ChatGptAccountId;
+                existing.TokenExpiresUtcTicks = fresh.TokenExpiresUtcTicks;
+                existing.LastRefreshIso = fresh.LastRefreshIso;
+                existing.NeedsReauth = false;
+                existing.ReauthReason = null;
+                existing.LastAuthFailureUtcTicks = 0;
+                SaveLocked();
+                return null;
+            }
+        }
+
+        public void MarkNeedsReauth(string accountId, string reason)
+        {
+            if (string.IsNullOrEmpty(accountId)) return;
+            EnsureLoaded();
+            lock (syncLock)
+            {
+                int idx = accounts.FindIndex(a => string.Equals(a.AccountId, accountId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) return;
+                accounts[idx].NeedsReauth = true;
+                accounts[idx].ReauthReason = string.IsNullOrEmpty(reason) ? "登录已失效，请在设置中重新登录" : reason;
+                accounts[idx].AccessToken = null;
+                accounts[idx].TokenExpiresUtcTicks = 0;
+                accounts[idx].LastAuthFailureUtcTicks = DateTime.UtcNow.Ticks;
+                SaveLocked();
+            }
+        }
+
+        public void ClearNeedsReauth(string accountId)
+        {
+            if (string.IsNullOrEmpty(accountId)) return;
+            EnsureLoaded();
+            lock (syncLock)
+            {
+                int idx = accounts.FindIndex(a => string.Equals(a.AccountId, accountId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) return;
+                if (accounts[idx].NeedsReauth || !string.IsNullOrEmpty(accounts[idx].ReauthReason))
+                {
+                    accounts[idx].NeedsReauth = false;
+                    accounts[idx].ReauthReason = null;
+                    accounts[idx].LastAuthFailureUtcTicks = 0;
+                    SaveLocked();
+                }
+            }
+        }
+
+        public void ShareRotatedRefreshToken(StoredAccount refreshed, string previousRefreshToken)
+        {
+            if (refreshed == null || string.IsNullOrEmpty(refreshed.RefreshToken) || string.IsNullOrEmpty(previousRefreshToken))
+                return;
+            if (string.Equals(refreshed.RefreshToken, previousRefreshToken, StringComparison.Ordinal))
+                return;
+            EnsureLoaded();
+            lock (syncLock)
+            {
+                bool changed = false;
+                foreach (StoredAccount a in accounts)
+                {
+                    if (string.Equals(a.AccountId, refreshed.AccountId, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!string.Equals(a.Email, refreshed.Email, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals((a.RefreshToken ?? "").Trim(), previousRefreshToken.Trim(), StringComparison.Ordinal))
+                    {
+                        a.RefreshToken = refreshed.RefreshToken;
+                        a.NeedsReauth = false;
+                        a.ReauthReason = null;
+                        changed = true;
+                    }
+                }
+                if (changed) SaveLocked();
+            }
+        }
+
+        public void SyncLiveAuthAfterRefresh(StoredAccount refreshed, string previousRefreshToken)
+        {
+            if (refreshed == null || string.IsNullOrEmpty(refreshed.AccessToken) || string.IsNullOrEmpty(refreshed.RefreshToken))
+                return;
+            try
+            {
+                Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+                if (root == null) return;
+                StoredAccount live = ParseAuthJson(root);
+                if (live == null || !MatchesAccount(refreshed, live.Email, live.ChatGptAccountId)) return;
+
+                string liveRt = (live.RefreshToken ?? "").Trim();
+                string prevRt = (previousRefreshToken ?? "").Trim();
+                if (!string.IsNullOrEmpty(prevRt) && liveRt == prevRt)
+                {
+                    WriteAuthJsonAtomic(refreshed);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public bool RemoveAccountById(string accountId)
+        {
+            if (string.IsNullOrEmpty(accountId)) return false;
+            EnsureLoaded();
+            lock (syncLock)
+            {
+                int idx = accounts.FindIndex(a => string.Equals(a.AccountId, accountId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) return false;
+                accounts.RemoveAt(idx);
+                SaveLocked();
+                return true;
+            }
+        }
+
         public bool RemoveAccount(string email)
         {
             if (string.IsNullOrEmpty(email)) return false;
@@ -130,6 +412,8 @@ namespace CodexQuotaAutopilot
                 return "~/.codex/auth.json 中没有有效的 Codex 登录令牌。";
             if (string.IsNullOrEmpty(acc.Email))
                 return "无法从 id_token 中解析账号邮箱。";
+            acc.NeedsReauth = false;
+            acc.ReauthReason = null;
             lock (syncLock)
             {
                 UpsertLocked(acc);
@@ -139,21 +423,35 @@ namespace CodexQuotaAutopilot
             return null;
         }
 
-        public string ActivateAccount(string email)
+        public string ActivateAccount(string idOrEmail, bool allowRefresh)
         {
-            if (string.IsNullOrEmpty(email)) return "目标账号邮箱为空。";
+            if (string.IsNullOrEmpty(idOrEmail)) return "目标账号为空。";
             EnsureLoaded();
-            // 1. 切换前先同步当前活跃账号磁盘上的最新令牌，防止丢失轮换
+            // 切换前先同步刚退出账号磁盘上的最新令牌，防止丢失轮换
             SyncFromLiveAuth();
 
-            StoredAccount target = FindByEmail(email);
-            if (target == null) return "本地账号库中未找到：" + email;
+            StoredAccount target = FindByIdOrEmail(idOrEmail);
+            if (target == null) return "本地账号库中未找到：" + idOrEmail;
+            if (target.NeedsReauth) return "该账号登录已失效，请在设置中点击「重新登录选中账号」。";
 
-            // 2. 确保目标账号 access_token 有效（过期或缺失时自动刷新）
-            string refreshErr = CodexOAuthClient.EnsureFreshAccessToken(this, target, false);
+            // 仅当 access_token 缺失或即将在 10 分钟内过期时才允许刷新，防止不必要的 token 轮换
+            DateTime exp = target.TokenExpiresUtcTicks > 0 ? new DateTime(target.TokenExpiresUtcTicks, DateTimeKind.Utc) : DateTime.MinValue;
+            bool needRefresh = string.IsNullOrEmpty(target.AccessToken) || exp <= DateTime.UtcNow.AddMinutes(10);
+            if (needRefresh && allowRefresh)
+            {
+                string refreshErr = CodexOAuthClient.EnsureFreshAccessToken(this, target, false, true);
+                if (refreshErr != null && string.IsNullOrEmpty(target.AccessToken))
+                {
+                    return "无法获取该账号的访问令牌：" + refreshErr;
+                }
+                if (target.NeedsReauth)
+                {
+                    return "该账号登录已失效，请在设置中重新登录。";
+                }
+            }
             if (string.IsNullOrEmpty(target.AccessToken))
             {
-                return "无法获取该账号的访问令牌：" + (refreshErr ?? "请重新登录该账号。");
+                return "该账号缺少有效的访问令牌，请关闭冲突工具或重新登录。";
             }
             if (string.IsNullOrEmpty(target.ChatGptAccountId))
             {
@@ -165,52 +463,67 @@ namespace CodexQuotaAutopilot
                 return "该账号缺少 ChatGPT Workspace ID，请在设置中重新登录。";
             }
 
-            // 3. 原子写入 ~/.codex/auth.json
             try
             {
-                string lastRefresh = !string.IsNullOrEmpty(target.LastRefreshIso)
-                    ? target.LastRefreshIso
-                    : DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture);
-
-                Dictionary<string, object> tokens = new Dictionary<string, object>();
-                if (!string.IsNullOrEmpty(target.IdToken)) tokens["id_token"] = target.IdToken;
-                tokens["access_token"] = target.AccessToken;
-                if (!string.IsNullOrEmpty(target.RefreshToken)) tokens["refresh_token"] = target.RefreshToken;
-                tokens["account_id"] = target.ChatGptAccountId;
-
-                Dictionary<string, object> payload = new Dictionary<string, object>();
-                payload["OPENAI_API_KEY"] = null;
-                payload["auth_mode"] = "chatgpt";
-                payload["last_refresh"] = lastRefresh;
-                payload["tokens"] = tokens;
-
-                string json = JsonHelper.Serialize(payload);
-                Directory.CreateDirectory(AppPaths.CodexDir);
-                string authPath = AppPaths.CodexAuthPath;
-                string tmp = authPath + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
-                File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                if (File.Exists(authPath))
-                {
-                    try
-                    {
-                        File.Replace(tmp, authPath, null);
-                    }
-                    catch
-                    {
-                        File.Delete(authPath);
-                        File.Move(tmp, authPath);
-                    }
-                }
-                else
-                {
-                    File.Move(tmp, authPath);
-                }
+                WriteAuthJsonAtomic(target);
                 return null;
             }
             catch (Exception ex)
             {
                 return "写入 ~/.codex/auth.json 失败：" + ex.Message;
             }
+        }
+
+        private static void WriteAuthJsonAtomic(StoredAccount target)
+        {
+            string lastRefresh = !string.IsNullOrEmpty(target.LastRefreshIso)
+                ? target.LastRefreshIso
+                : DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture);
+
+            Dictionary<string, object> tokens = new Dictionary<string, object>();
+            if (!string.IsNullOrEmpty(target.IdToken)) tokens["id_token"] = target.IdToken;
+            tokens["access_token"] = target.AccessToken;
+            if (!string.IsNullOrEmpty(target.RefreshToken)) tokens["refresh_token"] = target.RefreshToken;
+            tokens["account_id"] = target.ChatGptAccountId;
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["OPENAI_API_KEY"] = null;
+            payload["auth_mode"] = "chatgpt";
+            payload["last_refresh"] = lastRefresh;
+            payload["tokens"] = tokens;
+
+            string json = JsonHelper.Serialize(payload);
+            Directory.CreateDirectory(AppPaths.CodexDir);
+            string authPath = AppPaths.CodexAuthPath;
+            string tmp = authPath + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            if (File.Exists(authPath))
+            {
+                try
+                {
+                    File.Replace(tmp, authPath, null);
+                }
+                catch
+                {
+                    File.Delete(authPath);
+                    File.Move(tmp, authPath);
+                }
+            }
+            else
+            {
+                File.Move(tmp, authPath);
+            }
+        }
+
+        public static bool MatchesAccount(StoredAccount a, string email, string chatGptAccountId)
+        {
+            if (a == null || string.IsNullOrEmpty(email)) return false;
+            if (!string.Equals(a.Email, email, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrEmpty(a.ChatGptAccountId) && !string.IsNullOrEmpty(chatGptAccountId))
+            {
+                return string.Equals(a.ChatGptAccountId, chatGptAccountId, StringComparison.OrdinalIgnoreCase);
+            }
+            return true;
         }
 
         private void SyncFromLiveAuthLocked()
@@ -220,48 +533,55 @@ namespace CodexQuotaAutopilot
             StoredAccount live = ParseAuthJson(root);
             if (live == null || string.IsNullOrEmpty(live.Email)) return;
 
-            int idx = accounts.FindIndex(a =>
-                (!string.IsNullOrEmpty(live.Email) && string.Equals(a.Email, live.Email, StringComparison.OrdinalIgnoreCase)));
-            if (idx < 0)
-            {
-                if (!string.IsNullOrEmpty(live.RefreshToken) || !string.IsNullOrEmpty(live.AccessToken))
-                {
-                    accounts.Add(live);
-                    SaveLocked();
-                }
-                return;
-            }
+            // 只同步已托管的同 (Email + Workspace) 账号，绝不静默把临时登录的新账号塞进列表
+            int idx = accounts.FindIndex(a => MatchesAccount(a, live.Email, live.ChatGptAccountId));
+            if (idx < 0) return;
 
             StoredAccount existing = accounts[idx];
             bool changed = false;
             DateTime liveRefresh = ParseIsoUtc(live.LastRefreshIso);
             DateTime existingRefresh = ParseIsoUtc(existing.LastRefreshIso);
-            bool liveIsNewer = liveRefresh > existingRefresh || existingRefresh == DateTime.MinValue;
 
-            if (liveIsNewer && !string.IsNullOrEmpty(live.RefreshToken) && live.RefreshToken != existing.RefreshToken)
+            if (liveRefresh > existingRefresh)
             {
-                existing.RefreshToken = live.RefreshToken;
-                changed = true;
+                if (!string.IsNullOrEmpty(live.RefreshToken) && live.RefreshToken != existing.RefreshToken)
+                {
+                    existing.RefreshToken = live.RefreshToken;
+                    existing.NeedsReauth = false;
+                    existing.ReauthReason = null;
+                    changed = true;
+                }
+                if (!string.IsNullOrEmpty(live.AccessToken) && live.AccessToken != existing.AccessToken)
+                {
+                    existing.AccessToken = live.AccessToken;
+                    existing.TokenExpiresUtcTicks = live.TokenExpiresUtcTicks;
+                    changed = true;
+                }
+                if (!string.IsNullOrEmpty(live.IdToken) && live.IdToken != existing.IdToken)
+                {
+                    existing.IdToken = live.IdToken;
+                    changed = true;
+                }
+                if (!string.IsNullOrEmpty(live.LastRefreshIso))
+                {
+                    existing.LastRefreshIso = live.LastRefreshIso;
+                    changed = true;
+                }
             }
-            if ((liveIsNewer || string.IsNullOrEmpty(existing.AccessToken)) && !string.IsNullOrEmpty(live.AccessToken) && live.AccessToken != existing.AccessToken)
+            else if (existingRefresh > liveRefresh
+                && !existing.NeedsReauth
+                && !string.IsNullOrEmpty(existing.RefreshToken)
+                && !string.IsNullOrEmpty(existing.AccessToken)
+                && !string.IsNullOrEmpty(live.RefreshToken)
+                && !string.Equals(existing.RefreshToken, live.RefreshToken, StringComparison.Ordinal))
             {
-                existing.AccessToken = live.AccessToken;
-                existing.TokenExpiresUtcTicks = live.TokenExpiresUtcTicks;
-                changed = true;
+                // 看板刚完成刷新而磁盘 auth.json 还是旧代：把最新令牌写回磁盘，避免 Codex 拿旧 token 触发 refresh_token_reused
+                try { WriteAuthJsonAtomic(existing); } catch { }
             }
-            if (!string.IsNullOrEmpty(live.IdToken) && (liveIsNewer || string.IsNullOrEmpty(existing.IdToken)) && live.IdToken != existing.IdToken)
-            {
-                existing.IdToken = live.IdToken;
-                changed = true;
-            }
-            if (!string.IsNullOrEmpty(live.ChatGptAccountId) && string.IsNullOrEmpty(existing.ChatGptAccountId))
+
+            if (string.IsNullOrEmpty(existing.ChatGptAccountId) && !string.IsNullOrEmpty(live.ChatGptAccountId))
             {
                 existing.ChatGptAccountId = live.ChatGptAccountId;
-                changed = true;
-            }
-            if (liveRefresh > existingRefresh && !string.IsNullOrEmpty(live.LastRefreshIso))
-            {
-                existing.LastRefreshIso = live.LastRefreshIso;
                 changed = true;
             }
             if (changed) SaveLocked();
@@ -270,7 +590,6 @@ namespace CodexQuotaAutopilot
         private void MigrateInitialLocked()
         {
             bool migrated = false;
-            // 一次性从旧 ~/.cc-switch/codex_oauth_auth.json 导入已有账号（仅当自身 accounts.dat 为空时触发）
             try
             {
                 string legacyPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".cc-switch", "codex_oauth_auth.json");
@@ -318,28 +637,20 @@ namespace CodexQuotaAutopilot
             catch
             {
             }
-
-            // 按 1号~6号默认别名顺序排序（如果匹配）
-            try
-            {
-                WidgetConfig wc = WidgetConfig.Load();
-                accounts.Sort(delegate(StoredAccount a, StoredAccount b)
-                {
-                    string aa = wc.AliasFor(a.Email) ?? a.Email ?? "";
-                    string bb = wc.AliasFor(b.Email) ?? b.Email ?? "";
-                    return string.Compare(aa, bb, StringComparison.OrdinalIgnoreCase);
-                });
-            }
-            catch
-            {
-            }
-
             if (migrated) SaveLocked();
         }
 
         private void UpsertLocked(StoredAccount incoming)
         {
-            int idx = accounts.FindIndex(a => string.Equals(a.Email, incoming.Email, StringComparison.OrdinalIgnoreCase));
+            int idx = -1;
+            if (!string.IsNullOrEmpty(incoming.AccountId))
+            {
+                idx = accounts.FindIndex(a => string.Equals(a.AccountId, incoming.AccountId, StringComparison.OrdinalIgnoreCase));
+            }
+            if (idx < 0)
+            {
+                idx = accounts.FindIndex(a => MatchesAccount(a, incoming.Email, incoming.ChatGptAccountId));
+            }
             if (idx >= 0)
             {
                 StoredAccount cur = accounts[idx];
@@ -355,6 +666,9 @@ namespace CodexQuotaAutopilot
                 if (!string.IsNullOrEmpty(incoming.LastRefreshIso)) cur.LastRefreshIso = incoming.LastRefreshIso;
                 if (!string.IsNullOrEmpty(incoming.Plan)) cur.Plan = incoming.Plan;
                 if (incoming.AuthenticatedAtUnix > 0) cur.AuthenticatedAtUnix = incoming.AuthenticatedAtUnix;
+                cur.NeedsReauth = incoming.NeedsReauth;
+                cur.ReauthReason = incoming.ReauthReason;
+                cur.LastAuthFailureUtcTicks = incoming.LastAuthFailureUtcTicks;
             }
             else
             {
@@ -379,7 +693,11 @@ namespace CodexQuotaAutopilot
                 {
                     foreach (StoredAccount a in arr)
                     {
-                        if (a != null && !string.IsNullOrEmpty(a.Email)) accounts.Add(a);
+                        if (a != null && !string.IsNullOrEmpty(a.Email))
+                        {
+                            if (string.IsNullOrEmpty(a.AccountId)) a.AccountId = Guid.NewGuid().ToString("N");
+                            accounts.Add(a);
+                        }
                     }
                 }
             }
@@ -418,7 +736,10 @@ namespace CodexQuotaAutopilot
                 TokenExpiresUtcTicks = a.TokenExpiresUtcTicks,
                 LastRefreshIso = a.LastRefreshIso,
                 AuthenticatedAtUnix = a.AuthenticatedAtUnix,
-                Plan = a.Plan
+                Plan = a.Plan,
+                NeedsReauth = a.NeedsReauth,
+                ReauthReason = a.ReauthReason,
+                LastAuthFailureUtcTicks = a.LastAuthFailureUtcTicks
             };
         }
 
@@ -515,64 +836,225 @@ namespace CodexQuotaAutopilot
         private const string TokenEndpoint = "https://auth.openai.com/oauth/token";
         private const string RedirectUri = "http://localhost:1455/auth/callback";
         private const string Originator = "codex_cli_rs";
+        public const string CliUserAgent = "codex_cli_rs/0.177.3";
+        // 跨账号全局串行令牌刷新锁（源自 cc-switch 4.0.64 refresh_with_token_serialized），
+        // 杜绝同一 IP 并发调用 /oauth/token 触发风控或频控
+        private static readonly object GlobalRefreshNetworkLock = new object();
 
         static CodexOAuthClient()
         {
             try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
-            try { ServicePointManager.DefaultConnectionLimit = 16; } catch { }
+            try { ServicePointManager.DefaultConnectionLimit = 8; } catch { }
         }
 
-        public static string EnsureFreshAccessToken(CodexAccountStore store, StoredAccount acc, bool forceRefresh)
+        private static string ExtractErrorCode(string body)
+        {
+            Dictionary<string, object> root = JsonHelper.ParseObject(body);
+            if (root == null) return "";
+            object errObj;
+            if (root.TryGetValue("error", out errObj) && errObj != null)
+            {
+                Dictionary<string, object> errDict = errObj as Dictionary<string, object>;
+                if (errDict != null)
+                {
+                    string c = JsonHelper.GetString(errDict, "code");
+                    if (!string.IsNullOrEmpty(c)) return c.Trim().ToLowerInvariant();
+                }
+                string es = errObj as string;
+                if (!string.IsNullOrEmpty(es)) return es.Trim().ToLowerInvariant();
+            }
+            string topCode = JsonHelper.GetString(root, "code");
+            return string.IsNullOrEmpty(topCode) ? "" : topCode.Trim().ToLowerInvariant();
+        }
+
+        private static bool IsPermanentRefreshRejection(int status, string errorCode)
+        {
+            if (status == 401) return true;
+            if (errorCode == "invalid_grant"
+                || errorCode == "refresh_token_expired"
+                || errorCode == "refresh_token_reused"
+                || errorCode == "refresh_token_invalidated")
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static void CopyFields(StoredAccount dst, StoredAccount src)
+        {
+            if (dst == null || src == null) return;
+            dst.AccessToken = src.AccessToken;
+            dst.RefreshToken = src.RefreshToken;
+            dst.IdToken = src.IdToken;
+            dst.ChatGptAccountId = src.ChatGptAccountId;
+            dst.TokenExpiresUtcTicks = src.TokenExpiresUtcTicks;
+            dst.LastRefreshIso = src.LastRefreshIso;
+            dst.NeedsReauth = src.NeedsReauth;
+            dst.ReauthReason = src.ReauthReason;
+            dst.LastAuthFailureUtcTicks = src.LastAuthFailureUtcTicks;
+        }
+
+        public static string EnsureFreshAccessToken(CodexAccountStore store, StoredAccount acc, bool forceRefresh, bool allowNetworkRefresh)
         {
             if (acc == null) return "账号为空";
-            DateTime exp = acc.TokenExpiresUtcTicks > 0 ? new DateTime(acc.TokenExpiresUtcTicks, DateTimeKind.Utc) : DateTime.MinValue;
-            bool valid = !forceRefresh && !string.IsNullOrEmpty(acc.AccessToken) && exp > DateTime.UtcNow.AddMinutes(2);
-            if (valid) return null;
-            if (string.IsNullOrEmpty(acc.RefreshToken)) return "缺少 refresh_token，请在设置中重新登录";
+            object lk = store.GetRefreshLock(acc.AccountId);
+            lock (lk)
+            {
+                // 进锁后重读最新快照 + 同步磁盘上 Codex 客户端可能刚刚轮换的新代
+                StoredAccount latest = store.FindById(acc.AccountId) ?? acc;
+                StoredAccount adopted;
+                if (store.TryAdoptNewerLiveAuthForAccount(latest, out adopted) && adopted != null)
+                {
+                    latest = adopted;
+                }
+                CopyFields(acc, latest);
 
+                if (latest.NeedsReauth)
+                {
+                    return latest.ReauthReason ?? "登录已失效，请在设置中重新登录";
+                }
+
+                DateTime exp = latest.TokenExpiresUtcTicks > 0 ? new DateTime(latest.TokenExpiresUtcTicks, DateTimeKind.Utc) : DateTime.MinValue;
+                bool valid = !forceRefresh && !string.IsNullOrEmpty(latest.AccessToken) && exp > DateTime.UtcNow.AddMinutes(10);
+                if (valid) return null;
+
+                if (!allowNetworkRefresh)
+                {
+                    return "已暂停自动刷新令牌";
+                }
+                if (string.IsNullOrEmpty(latest.RefreshToken))
+                {
+                    store.MarkNeedsReauth(latest.AccountId, "缺少 refresh_token，请在设置中重新登录");
+                    acc.NeedsReauth = true;
+                    return "缺少 refresh_token，请在设置中重新登录";
+                }
+
+                string usedRefresh = latest.RefreshToken.Trim();
+                string body;
+                int status;
+                string err = DoRefreshPost(usedRefresh, out body, out status);
+                if (err != null) return err;
+
+                if (status < 200 || status >= 300)
+                {
+                    string code = ExtractErrorCode(body);
+                    if (IsPermanentRefreshRejection(status, code))
+                    {
+                        // 仅在磁盘上存在同账号且不同的新 refresh_token 时做一次恢复重试
+                        StoredAccount recovered = store.TryAdoptDifferentLiveRefreshTokenOnReject(latest, usedRefresh);
+                        if (recovered != null && !string.IsNullOrEmpty(recovered.RefreshToken))
+                        {
+                            usedRefresh = recovered.RefreshToken.Trim();
+                            latest = recovered;
+                            // 若随新 refresh_token 一并采纳了尚未临期的有效 access_token，直接复用避免额外轮换 RT
+                            DateTime recExp = latest.TokenExpiresUtcTicks > 0 ? new DateTime(latest.TokenExpiresUtcTicks, DateTimeKind.Utc) : DateTime.MinValue;
+                            if (!string.IsNullOrEmpty(latest.AccessToken) && recExp > DateTime.UtcNow.AddMinutes(10))
+                            {
+                                CopyFields(acc, latest);
+                                return null;
+                            }
+                            err = DoRefreshPost(usedRefresh, out body, out status);
+                            if (err != null) return err;
+                            if (status < 200 || status >= 300)
+                            {
+                                string retryCode = ExtractErrorCode(body);
+                                if (IsPermanentRefreshRejection(status, retryCode))
+                                {
+                                    string reason = "登录已失效，请在设置中重新登录";
+                                    store.MarkNeedsReauth(latest.AccountId, reason);
+                                    acc.NeedsReauth = true;
+                                    acc.ReauthReason = reason;
+                                    acc.AccessToken = null;
+                                    acc.TokenExpiresUtcTicks = 0;
+                                    return reason;
+                                }
+                                return "刷新令牌失败 (HTTP " + status + ")";
+                            }
+                        }
+                        else
+                        {
+                            string reason = "登录已失效，请在设置中重新登录";
+                            store.MarkNeedsReauth(latest.AccountId, reason);
+                            acc.NeedsReauth = true;
+                            acc.ReauthReason = reason;
+                            acc.AccessToken = null;
+                            acc.TokenExpiresUtcTicks = 0;
+                            return reason;
+                        }
+                    }
+                    else
+                    {
+                        return "刷新令牌失败 (HTTP " + status + ")";
+                    }
+                }
+
+                Dictionary<string, object> root = JsonHelper.ParseObject(body);
+                string newAccess = JsonHelper.GetString(root, "access_token");
+                if (string.IsNullOrEmpty(newAccess)) return "刷新响应缺少 access_token";
+
+                string newId = JsonHelper.GetString(root, "id_token");
+                // 拒绝跨 Workspace 刷新覆盖（源自 cc-switch 4.0.64 #11023）：防止把原账号篡改或制造重复账号
+                string refreshedWs = CodexAccountStore.ExtractChatGptAccountId(newId) ?? CodexAccountStore.ExtractChatGptAccountId(newAccess);
+                if (!string.IsNullOrEmpty(latest.ChatGptAccountId) && !string.IsNullOrEmpty(refreshedWs)
+                    && !string.Equals(latest.ChatGptAccountId, refreshedWs, StringComparison.OrdinalIgnoreCase))
+                {
+                    string reason = "工作区已切换，请在设置中重新登录原工作区";
+                    store.MarkNeedsReauth(latest.AccountId, reason);
+                    acc.NeedsReauth = true;
+                    acc.ReauthReason = reason;
+                    acc.AccessToken = null;
+                    acc.TokenExpiresUtcTicks = 0;
+                    return reason;
+                }
+
+                latest.AccessToken = newAccess;
+                long expiresIn = JsonHelper.GetLong(root, "expires_in");
+                DateTime newExp = CodexAccountStore.ParseJwtExpUtc(newAccess);
+                if (expiresIn > 0 && newExp <= DateTime.UtcNow.AddMinutes(5))
+                {
+                    newExp = DateTime.UtcNow.AddSeconds(expiresIn);
+                }
+                latest.TokenExpiresUtcTicks = newExp.Ticks;
+                latest.LastRefreshIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture);
+
+                string newRefresh = JsonHelper.GetString(root, "refresh_token");
+                if (!string.IsNullOrEmpty(newRefresh)) latest.RefreshToken = newRefresh.Trim();
+                if (!string.IsNullOrEmpty(newId))
+                {
+                    latest.IdToken = newId;
+                    if (string.IsNullOrEmpty(latest.ChatGptAccountId))
+                        latest.ChatGptAccountId = CodexAccountStore.ExtractChatGptAccountId(newId);
+                }
+                if (string.IsNullOrEmpty(latest.ChatGptAccountId))
+                    latest.ChatGptAccountId = refreshedWs;
+
+                latest.NeedsReauth = false;
+                latest.ReauthReason = null;
+                latest.LastAuthFailureUtcTicks = 0;
+
+                // 持久化 + 同步同用户副本 + 同步活跃磁盘 auth.json
+                store.AddOrUpdateAccount(latest);
+                store.ShareRotatedRefreshToken(latest, usedRefresh);
+                store.SyncLiveAuthAfterRefresh(latest, usedRefresh);
+                CopyFields(acc, latest);
+                return null;
+            }
+        }
+
+        private static string DoRefreshPost(string refreshToken, out string body, out int status)
+        {
             string form =
                 "grant_type=refresh_token" +
-                "&refresh_token=" + Uri.EscapeDataString(acc.RefreshToken) +
+                "&refresh_token=" + Uri.EscapeDataString(refreshToken) +
                 "&client_id=" + Uri.EscapeDataString(ClientId) +
                 "&scope=" + Uri.EscapeDataString("openid profile email");
-
-            string body;
-            int status;
-            string err = PostForm(TokenEndpoint, form, out body, out status);
-            if (err != null) return err;
-            if (status < 200 || status >= 300)
+            lock (GlobalRefreshNetworkLock)
             {
-                return "刷新令牌失败 (HTTP " + status + ")";
+                string err = PostForm(TokenEndpoint, form, out body, out status);
+                // 每次联网刷新后额外间隔 400ms，避免连续刷新触发频控
+                try { Thread.Sleep(400); } catch { }
+                return err;
             }
-
-            Dictionary<string, object> root = JsonHelper.ParseObject(body);
-            string newAccess = JsonHelper.GetString(root, "access_token");
-            if (string.IsNullOrEmpty(newAccess)) return "刷新响应缺少 access_token";
-
-            acc.AccessToken = newAccess;
-            long expiresIn = JsonHelper.GetLong(root, "expires_in");
-            DateTime newExp = CodexAccountStore.ParseJwtExpUtc(newAccess);
-            if (expiresIn > 0 && newExp <= DateTime.UtcNow.AddMinutes(5))
-            {
-                newExp = DateTime.UtcNow.AddSeconds(expiresIn);
-            }
-            acc.TokenExpiresUtcTicks = newExp.Ticks;
-            acc.LastRefreshIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture);
-
-            string newRefresh = JsonHelper.GetString(root, "refresh_token");
-            if (!string.IsNullOrEmpty(newRefresh)) acc.RefreshToken = newRefresh;
-            string newId = JsonHelper.GetString(root, "id_token");
-            if (!string.IsNullOrEmpty(newId))
-            {
-                acc.IdToken = newId;
-                if (string.IsNullOrEmpty(acc.ChatGptAccountId))
-                    acc.ChatGptAccountId = CodexAccountStore.ExtractChatGptAccountId(newId);
-            }
-            if (string.IsNullOrEmpty(acc.ChatGptAccountId))
-                acc.ChatGptAccountId = CodexAccountStore.ExtractChatGptAccountId(newAccess);
-
-            store.AddOrUpdateAccount(acc);
-            return null;
         }
 
         public static StoredAccount LoginWithBrowser(Action<string> onStatus, ManualResetEvent cancelEvent, out string error)
@@ -626,28 +1108,22 @@ namespace CodexQuotaAutopilot
                     string qCode = ctx.Request.QueryString["code"];
                     string qErr = ctx.Request.QueryString["error"];
 
-                    string html;
-                    int statusCode = 200;
                     if (qState != state)
                     {
-                        statusCode = 400;
-                        html = "<html><meta charset='utf-8'><body><h3>授权参数无效，请关闭此页并重试。</h3></body></html>";
-                        WriteHtml(ctx.Response, statusCode, html);
+                        WriteHtml(ctx.Response, 400, "<html><meta charset='utf-8'><body><h3>授权参数无效，请关闭此页并重试。</h3></body></html>");
                         ar = listener.BeginGetContext(null, null);
                         continue;
                     }
                     if (!string.IsNullOrEmpty(qErr))
                     {
-                        html = "<html><meta charset='utf-8'><body><h3>授权被拒绝，请返回看板重试。</h3></body></html>";
-                        WriteHtml(ctx.Response, 200, html);
+                        WriteHtml(ctx.Response, 200, "<html><meta charset='utf-8'><body><h3>授权被拒绝，请返回看板重试。</h3></body></html>");
                         error = "浏览器授权被拒绝：" + qErr;
                         return null;
                     }
                     if (!string.IsNullOrEmpty(qCode))
                     {
                         authCode = qCode;
-                        html = "<html><meta charset='utf-8'><body><h3>授权成功！请关闭此窗口并返回 CodexQuotaAutopilot。</h3></body></html>";
-                        WriteHtml(ctx.Response, 200, html);
+                        WriteHtml(ctx.Response, 200, "<html><meta charset='utf-8'><body><h3>授权成功！请关闭此窗口并返回 CodexQuotaAutopilot。</h3></body></html>");
                         break;
                     }
                     WriteHtml(ctx.Response, 400, "<html><meta charset='utf-8'><body><h3>缺少授权码。</h3></body></html>");
@@ -700,7 +1176,7 @@ namespace CodexQuotaAutopilot
                 acc.Email = email.Trim();
                 acc.ChatGptAccountId = ws;
                 acc.AccessToken = access;
-                acc.RefreshToken = refresh;
+                acc.RefreshToken = refresh.Trim();
                 acc.IdToken = idToken;
                 acc.TokenExpiresUtcTicks = CodexAccountStore.ParseJwtExpUtc(access).Ticks;
                 acc.LastRefreshIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture);
@@ -746,7 +1222,7 @@ namespace CodexQuotaAutopilot
                 HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
                 req.Method = "POST";
                 req.ContentType = "application/x-www-form-urlencoded";
-                req.UserAgent = "codex-cli";
+                req.UserAgent = CliUserAgent;
                 req.Accept = "application/json";
                 req.Timeout = 15000;
                 req.ReadWriteTimeout = 15000;
@@ -813,15 +1289,26 @@ namespace CodexQuotaAutopilot
     internal static class CodexQuotaClient
     {
         private const string UsageEndpoint = "https://chatgpt.com/backend-api/wham/usage";
+        private static readonly object StateLock = new object();
+        private static readonly Dictionary<string, DateTime> BackoffUntilUtc = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, int> BackoffLevel = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, AccountData> LastGoodCache = new Dictionary<string, AccountData>(StringComparer.OrdinalIgnoreCase);
 
         static CodexQuotaClient()
         {
             try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
         }
 
-        public static ReadResult FetchAll(CodexAccountStore store)
+        public static ReadResult FetchAll(CodexAccountStore store, bool isManualRefresh)
         {
             ReadResult result = new ReadResult();
+            bool ccSwitchRunning = CodexAccountStore.IsCcSwitchRunning();
+            bool allowNetworkRefresh = !ccSwitchRunning;
+            if (ccSwitchRunning)
+            {
+                result.Warning = "检测到 CC Switch 正在运行，已暂停自动刷新令牌以防冲突失效，请关闭 CC Switch。";
+            }
+
             store.SyncFromLiveAuth();
             List<StoredAccount> stored = store.Snapshot();
             if (stored.Count == 0)
@@ -832,20 +1319,30 @@ namespace CodexQuotaAutopilot
 
             string liveWs;
             string liveEmail = store.GetCurrentLiveEmail(out liveWs);
-
             AccountData[] items = new AccountData[stored.Count];
-            List<Thread> threads = new List<Thread>(stored.Count);
 
+            // 限制最大并发为 2，且账号间错峰 350ms，避免瞬间并发请求触发风控/429
+            SemaphoreSlim gate = new SemaphoreSlim(2, 2);
+            List<Thread> threads = new List<Thread>(stored.Count);
             for (int i = 0; i < stored.Count; i++)
             {
                 int idx = i;
                 StoredAccount acc = stored[i];
                 Thread t = new Thread(delegate()
                 {
-                    AccountData data = FetchOne(store, acc);
-                    data.IsCurrent = !string.IsNullOrEmpty(liveEmail) &&
-                        string.Equals(data.Email, liveEmail, StringComparison.OrdinalIgnoreCase);
-                    items[idx] = data;
+                    gate.Wait();
+                    try
+                    {
+                        if (idx >= 2) Thread.Sleep(350);
+                        bool isCur = CodexAccountStore.MatchesAccount(acc, liveEmail, liveWs);
+                        AccountData data = FetchOne(store, acc, isCur, allowNetworkRefresh, isManualRefresh);
+                        data.IsCurrent = isCur;
+                        items[idx] = data;
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
                 });
                 t.IsBackground = true;
                 t.Start();
@@ -854,44 +1351,89 @@ namespace CodexQuotaAutopilot
 
             foreach (Thread t in threads)
             {
-                try { t.Join(25000); } catch { }
+                try { t.Join(35000); } catch { }
             }
+            gate.Dispose();
+
+            // 合并本地会话日志中的最新 rate_limits 给当前活跃账号
+            TierData localFh, localWk;
+            string localPlan;
+            bool hasLocalRl = CodexSessionStats.TryReadLatestActiveRateLimits(out localFh, out localWk, out localPlan);
 
             for (int i = 0; i < stored.Count; i++)
             {
-                if (items[i] != null)
+                AccountData data = items[i];
+                if (data == null)
                 {
-                    result.Accounts.Add(items[i]);
-                    if ((items[i].FiveHour != null && items[i].FiveHour.HasData) ||
-                        (items[i].Weekly != null && items[i].Weekly.HasData))
+                    data = new AccountData
                     {
-                        result.HasQuota = true;
-                    }
+                        AccountId = stored[i].AccountId,
+                        ChatGptAccountId = stored[i].ChatGptAccountId,
+                        Email = stored[i].Email,
+                        Plan = stored[i].Plan,
+                        Error = "查询超时",
+                        IsCurrent = CodexAccountStore.MatchesAccount(stored[i], liveEmail, liveWs)
+                    };
                 }
-                else
+                if (data.IsCurrent && hasLocalRl)
                 {
-                    AccountData fallback = new AccountData();
-                    fallback.Email = stored[i].Email;
-                    fallback.Plan = stored[i].Plan;
-                    fallback.Error = "查询超时";
-                    fallback.IsCurrent = !string.IsNullOrEmpty(liveEmail) &&
-                        string.Equals(fallback.Email, liveEmail, StringComparison.OrdinalIgnoreCase);
-                    result.Accounts.Add(fallback);
+                    if ((data.FiveHour == null || !data.FiveHour.HasData) && localFh != null)
+                        data.FiveHour = localFh;
+                    if ((data.Weekly == null || !data.Weekly.HasData) && localWk != null)
+                        data.Weekly = localWk;
+                    if (string.IsNullOrEmpty(data.Plan) && !string.IsNullOrEmpty(localPlan))
+                        data.Plan = localPlan;
                 }
+                result.Accounts.Add(data);
+                if ((data.FiveHour != null && data.FiveHour.HasData) || (data.Weekly != null && data.Weekly.HasData))
+                    result.HasQuota = true;
             }
-
             return result;
         }
 
-        private static AccountData FetchOne(CodexAccountStore store, StoredAccount acc)
+        private static AccountData FetchOne(CodexAccountStore store, StoredAccount acc, bool isCurrent, bool allowNetworkRefresh, bool isManualRefresh)
         {
-            AccountData data = new AccountData();
-            data.AccountId = acc.AccountId;
-            data.ChatGptAccountId = acc.ChatGptAccountId;
-            data.Email = acc.Email;
-            data.Plan = acc.Plan;
+            string key = acc.AccountId ?? acc.Email ?? "";
+            AccountData data = new AccountData
+            {
+                AccountId = acc.AccountId,
+                ChatGptAccountId = acc.ChatGptAccountId,
+                Email = acc.Email,
+                Plan = acc.Plan,
+                NeedsReauth = acc.NeedsReauth
+            };
 
-            string tokenErr = CodexOAuthClient.EnsureFreshAccessToken(store, acc, false);
+            // 已被标记失效的账号直接跳过网络请求，避免反复撞 401 触发风控
+            if (acc.NeedsReauth)
+            {
+                data.Error = acc.ReauthReason ?? "登录已失效，请在设置中重新登录";
+                return data;
+            }
+
+            // 退避检查（429 / 5xx / 非活跃账号刷新失败冷却）
+            DateTime backoffUntil;
+            lock (StateLock)
+            {
+                if (!isManualRefresh && BackoffUntilUtc.TryGetValue(key, out backoffUntil) && DateTime.UtcNow < backoffUntil)
+                {
+                    AccountData cached;
+                    if (LastGoodCache.TryGetValue(key, out cached))
+                    {
+                        return CloneData(cached);
+                    }
+                    int remainMin = Math.Max(1, (int)Math.Ceiling((backoffUntil - DateTime.UtcNow).TotalMinutes));
+                    data.Error = "退避等待中（约 " + remainMin + " 分钟后重试）";
+                    return data;
+                }
+            }
+
+            string tokenErr = CodexOAuthClient.EnsureFreshAccessToken(store, acc, false, allowNetworkRefresh);
+            if (acc.NeedsReauth)
+            {
+                data.NeedsReauth = true;
+                data.Error = tokenErr ?? "登录已失效，请在设置中重新登录";
+                return data;
+            }
             if (string.IsNullOrEmpty(acc.AccessToken))
             {
                 data.Error = tokenErr ?? "缺少令牌";
@@ -901,12 +1443,24 @@ namespace CodexQuotaAutopilot
             string body;
             int status;
             string reqErr = GetUsage(acc.AccessToken, acc.ChatGptAccountId, out body, out status);
-            if ((status == 401 || status == 403) && !string.IsNullOrEmpty(acc.RefreshToken))
+            if (status == 401 && allowNetworkRefresh && !string.IsNullOrEmpty(acc.RefreshToken))
             {
-                tokenErr = CodexOAuthClient.EnsureFreshAccessToken(store, acc, true);
-                if (tokenErr == null && !string.IsNullOrEmpty(acc.AccessToken))
+                tokenErr = CodexOAuthClient.EnsureFreshAccessToken(store, acc, true, true);
+                if (tokenErr == null && !acc.NeedsReauth && !string.IsNullOrEmpty(acc.AccessToken))
                 {
                     reqErr = GetUsage(acc.AccessToken, acc.ChatGptAccountId, out body, out status);
+                }
+                else if (acc.NeedsReauth)
+                {
+                    data.NeedsReauth = true;
+                    data.Error = tokenErr ?? "登录已失效，请在设置中重新登录";
+                    return data;
+                }
+                else if (!isCurrent)
+                {
+                    SetBackoff(key, TimeSpan.FromHours(6));
+                    data.Error = tokenErr ?? "令牌刷新失败，6 小时后重试";
+                    return data;
                 }
             }
 
@@ -915,19 +1469,106 @@ namespace CodexQuotaAutopilot
                 data.Error = reqErr;
                 return data;
             }
+            if (status == 429)
+            {
+                TimeSpan wait = BumpBackoff(key);
+                data.Error = "请求过于频繁 (429)，已退避 " + (int)wait.TotalMinutes + " 分钟";
+                return data;
+            }
+            if (status >= 500)
+            {
+                TimeSpan wait = BumpBackoff(key);
+                data.Error = "服务暂不可用 (HTTP " + status + ")，退避 " + (int)wait.TotalMinutes + " 分钟";
+                return data;
+            }
+            if (status == 401 || status == 403)
+            {
+                data.Error = allowNetworkRefresh
+                    ? ("接口返回 HTTP " + status + "，请在设置中重新登录")
+                    : "检测到 CC Switch 正在运行，已跳过刷新";
+                if (allowNetworkRefresh && !isCurrent) SetBackoff(key, TimeSpan.FromHours(6));
+                return data;
+            }
             if (status < 200 || status >= 300)
             {
                 data.Error = "接口返回 HTTP " + status;
                 return data;
             }
 
+            ClearBackoff(key);
             ParseUsageResponse(body, data);
             if (!string.IsNullOrEmpty(data.Plan) && data.Plan != acc.Plan)
             {
                 acc.Plan = data.Plan;
                 store.AddOrUpdateAccount(acc);
             }
+            lock (StateLock)
+            {
+                LastGoodCache[key] = CloneData(data);
+            }
             return data;
+        }
+
+        private static TimeSpan BumpBackoff(string key)
+        {
+            lock (StateLock)
+            {
+                int lvl = 0;
+                BackoffLevel.TryGetValue(key, out lvl);
+                lvl = Math.Min(lvl + 1, 3);
+                BackoffLevel[key] = lvl;
+                int minutes = lvl == 1 ? 5 : (lvl == 2 ? 15 : 30);
+                TimeSpan span = TimeSpan.FromMinutes(minutes);
+                BackoffUntilUtc[key] = DateTime.UtcNow.Add(span);
+                return span;
+            }
+        }
+
+        private static void SetBackoff(string key, TimeSpan span)
+        {
+            lock (StateLock)
+            {
+                BackoffUntilUtc[key] = DateTime.UtcNow.Add(span);
+            }
+        }
+
+        private static void ClearBackoff(string key)
+        {
+            lock (StateLock)
+            {
+                BackoffUntilUtc.Remove(key);
+                BackoffLevel.Remove(key);
+            }
+        }
+
+        private static AccountData CloneData(AccountData src)
+        {
+            return new AccountData
+            {
+                AccountId = src.AccountId,
+                ChatGptAccountId = src.ChatGptAccountId,
+                Email = src.Email,
+                Plan = src.Plan,
+                IsCurrent = src.IsCurrent,
+                NeedsReauth = src.NeedsReauth,
+                Error = src.Error,
+                FiveHour = src.FiveHour == null ? new TierData() : new TierData
+                {
+                    HasData = src.FiveHour.HasData,
+                    Exhausted = src.FiveHour.Exhausted,
+                    Used = src.FiveHour.Used,
+                    Remaining = src.FiveHour.Remaining,
+                    ResetAt = src.FiveHour.ResetAt
+                },
+                Weekly = src.Weekly == null ? new TierData() : new TierData
+                {
+                    HasData = src.Weekly.HasData,
+                    Exhausted = src.Weekly.Exhausted,
+                    Used = src.Weekly.Used,
+                    Remaining = src.Weekly.Remaining,
+                    ResetAt = src.Weekly.ResetAt
+                }
+            };
         }
 
         private static string GetUsage(string accessToken, string accountId, out string body, out int status)
@@ -940,9 +1581,10 @@ namespace CodexQuotaAutopilot
                 req.Method = "GET";
                 req.Timeout = 12000;
                 req.ReadWriteTimeout = 12000;
-                req.UserAgent = "codex-cli";
+                req.UserAgent = CodexOAuthClient.CliUserAgent;
                 req.Accept = "application/json";
                 req.Headers["Authorization"] = "Bearer " + accessToken;
+                req.Headers["OpenAI-Beta"] = "codex-1";
                 if (!string.IsNullOrEmpty(accountId))
                 {
                     req.Headers["ChatGPT-Account-Id"] = accountId;
@@ -1016,20 +1658,13 @@ namespace CodexQuotaAutopilot
                 }
             }
 
-            // 兼容未知 limit_window_seconds 的极少数情况
             if (!data.FiveHour.HasData && primary != null && JsonHelper.GetLong(primary, "limit_window_seconds") == 0)
-            {
                 data.FiveHour = ParseWindow(primary, nowUnix);
-            }
             if (!data.Weekly.HasData && secondary != null && JsonHelper.GetLong(secondary, "limit_window_seconds") == 0)
-            {
                 data.Weekly = ParseWindow(secondary, nowUnix);
-            }
 
             if (data.Weekly.HasData && (data.Weekly.Used >= 99.9 || data.Weekly.Remaining <= 0.1))
-            {
                 data.Weekly.Exhausted = true;
-            }
             if (data.FiveHour.HasData)
             {
                 bool weeklyDone = data.Weekly.HasData && data.Weekly.Used >= 99.9;
@@ -1054,8 +1689,6 @@ namespace CodexQuotaAutopilot
                 long after = JsonHelper.GetLong(w, "reset_after_seconds");
                 if (after > 0) resetUnix = nowUnix + after;
             }
-
-            // 窗口已过重置时间，避免展示上一周期的过期已用百分比
             if (resetUnix > 0 && resetUnix <= nowUnix)
             {
                 t.HasData = true;
@@ -1065,7 +1698,6 @@ namespace CodexQuotaAutopilot
                 t.ResetAt = null;
                 return t;
             }
-
             if (JsonHelper.HasKey(w, "used_percent"))
             {
                 double used = JsonHelper.GetDouble(w, "used_percent");
@@ -1076,7 +1708,6 @@ namespace CodexQuotaAutopilot
                 t.HasData = true;
                 t.Exhausted = (used >= 99.9 || t.Remaining <= 0.1);
             }
-
             if (resetUnix > 0)
             {
                 t.ResetAt = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(resetUnix).ToLocalTime();
@@ -1084,7 +1715,7 @@ namespace CodexQuotaAutopilot
             return t;
         }
 
-        private static string MapPlanLabel(string planType)
+        public static string MapPlanLabel(string planType)
         {
             if (string.IsNullOrEmpty(planType)) return null;
             string p = planType.Trim().ToLowerInvariant();

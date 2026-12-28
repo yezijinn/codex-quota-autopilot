@@ -16,14 +16,16 @@ namespace CodexQuotaAutopilot
         private static void Dump(string path)
         {
             CodexAccountStore store = new CodexAccountStore();
-            ReadResult res = CodexQuotaClient.FetchAll(store);
+            ReadResult res = CodexQuotaClient.FetchAll(store, false);
             UsageStats stats = CodexSessionStats.ReadToday();
             StringBuilder sb = new StringBuilder();
+            if (!string.IsNullOrEmpty(res.Warning)) sb.AppendLine("WARNING|" + res.Warning);
             if (!string.IsNullOrEmpty(res.Error)) sb.AppendLine("ERROR|" + res.Error);
             foreach (AccountData a in res.Accounts)
             {
                 sb.Append(a.Email).Append('|').Append(a.Plan ?? "").Append('|');
                 sb.Append("current=").Append(a.IsCurrent ? "1" : "0").Append('|');
+                sb.Append("needsReauth=").Append(a.NeedsReauth ? "1" : "0").Append('|');
                 sb.Append("5h used=").Append(a.FiveHour.Used.ToString("0.#", CultureInfo.InvariantCulture))
                   .Append(" rem=").Append(a.FiveHour.Remaining.ToString("0.#", CultureInfo.InvariantCulture))
                   .Append(" exhausted=").Append(a.FiveHour.Exhausted ? "1" : "0")
@@ -52,19 +54,21 @@ namespace CodexQuotaAutopilot
             File.WriteAllText(path, report, new UTF8Encoding(false));
         }
 
-        private static void SwitchRestart(string email, string logPath)
+        private static void SwitchRestart(string idOrEmail, string logPath)
         {
             try
             {
-                CodexAccountStore store = new CodexAccountStore();
-                string err = store.ActivateAccount(email);
+                // 严格安全顺序：先停 Codex -> 再同步刚退出账号令牌 -> 再写入目标 auth.json -> 再重启
+                bool wasRunning;
+                string err = DesktopCodex.Stop(out wasRunning);
                 if (err == null)
                 {
-                    bool wasRunning;
-                    err = DesktopCodex.Stop(out wasRunning);
+                    CodexAccountStore store = new CodexAccountStore();
+                    store.SyncFromLiveAuth();
+                    err = store.ActivateAccount(idOrEmail, !CodexAccountStore.IsCcSwitchRunning());
                     if (err == null)
                     {
-                        Thread.Sleep(3000);
+                        Thread.Sleep(2000);
                         err = DesktopCodex.StartWithRetry();
                     }
                 }

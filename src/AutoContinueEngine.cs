@@ -414,7 +414,7 @@ namespace CodexQuotaAutopilot
             Log("步骤3：选择账号 " + Label(chosen) + "（5h 重置 " + resetText + "，已用 " + chosen.FiveHour.Used.ToString("0.#") + "%，剩余 " + chosen.FiveHour.Remaining.ToString("0.#") + "%）");
             SetStatus("步骤3：正在切换账号至 " + Label(chosen));
 
-            bool ok = switchAndRestartSync(chosen.Email, Label(chosen));
+            bool ok = switchAndRestartSync(!string.IsNullOrEmpty(chosen.AccountId) ? chosen.AccountId : chosen.Email, Label(chosen));
             if (!ok)
             {
                 Log("切换/重启失败，15 秒后重试");
@@ -1007,6 +1007,7 @@ namespace CodexQuotaAutopilot
             foreach (AccountData acc in accounts)
             {
                 if (acc == null || string.IsNullOrEmpty(acc.Email)) continue;
+                if (acc.NeedsReauth) continue;
                 if (string.Equals(acc.Email, currentEmail, StringComparison.OrdinalIgnoreCase)) continue;
                 long cd;
                 if (cooldown.TryGetValue(acc.Email.ToLowerInvariant(), out cd) && cd > nowUnix) continue;

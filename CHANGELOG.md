@@ -2,6 +2,23 @@
 
 本项目变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.1.0] - 2026-12-28
+
+### Added
+- **防风控与令牌轮换防撞毁加固**（对齐最新 `cc-switch 4.0.64` 与 `codex-account-switcher` 机制）：
+  - 新增跨账号全局串行令牌刷新锁（`GlobalRefreshNetworkLock` + 刷新间隔 `400ms`）与单账号独占刷新锁，杜绝同一账号并发刷新触发 OpenAI `refresh_token_reused`。
+  - 刷新成功后双向原子回写 `~/.codex/auth.json`，并自动向同用户且持有同一旧 `refresh_token` 的其他 workspace 副本同步新令牌。
+  - 新增 `NeedsReauth` 持久化熔断状态：被 OpenAI 永久拒绝（HTTP 401 / `invalid_grant` / `refresh_token_expired` / `refresh_token_reused` / `refresh_token_invalidated`）且磁盘无更新一代时，立即清空失效 `access_token` 并停止后续后台请求。
+  - 新增拒绝跨 Workspace 刷新覆盖保护：刷新响应返回不同 `chatgpt_account_id` 时拒绝写回原账号，防止账号串号或生成重复账号。
+  - 新增 CC Switch 进程共存检测：检测到 `cc-switch` 正在运行时自动暂停后台 OAuth 令牌刷新并在状态栏提示。
+  - 新增本地 `~/.codex/sessions` 最新 `rate_limits` 零请求读取：看板每 30 秒通过本地日志刷新活跃账号额度，网络轮询放缓至每 3 分钟一次（手动刷新加 10 秒防抖）。
+  - 「设置与账号管理」新增 **重新登录选中** 按钮，支持浏览器 PKCE 登录后原位修复失效账号。
+
+### Changed
+- 额度查询并发从全账号同时并发改为最多 2 并发 + 350ms 错峰，并加入 HTTP 429/5xx 指数退避（5m → 15m → 30m）与非活跃账号 401 六小时冷却。
+- 严格区分 `(Email + ChatGptAccountId)` 身份匹配；`SyncFromLiveAuth` 不再静默把未托管的临时账号自动追加进列表。
+- 切号顺序修正为：**先停止 Codex 客户端 → 再回读同步刚退出账号令牌 → 再原子写入目标 `auth.json` → 延时 2 秒重启 Codex**。
+
 ## [2.0.1] - 2026-12-28
 
 ### Changed

@@ -210,10 +210,12 @@ namespace CodexQuotaAutopilot
             lstAccounts.BorderStyle = BorderStyle.FixedSingle;
             Controls.Add(lstAccounts);
 
-            btnBrowserLogin = UiStyles.MakeButton("浏览器登录添加账号", 16, 434, 166, 30);
-            Button btnImport = UiStyles.MakeButton("导入当前 Codex 登录", 190, 434, 166, 30);
-            Button btnDelete = UiStyles.MakeButton("删除选中账号", 364, 434, 140, 30);
+            btnBrowserLogin = UiStyles.MakeButton("浏览器添加账号", 16, 434, 120, 30);
+            Button btnRelogin = UiStyles.MakeButton("重新登录选中", 142, 434, 114, 30);
+            Button btnImport = UiStyles.MakeButton("导入当前登录", 262, 434, 118, 30);
+            Button btnDelete = UiStyles.MakeButton("删除选中", 386, 434, 118, 30);
             Controls.Add(btnBrowserLogin);
+            Controls.Add(btnRelogin);
             Controls.Add(btnImport);
             Controls.Add(btnDelete);
 
@@ -248,7 +250,18 @@ namespace CodexQuotaAutopilot
             btnConfig.Click += delegate { OpenLocalFile("config.json"); };
             btnContinue.Click += delegate { OpenLocalFile("continue.txt"); };
 
-            btnBrowserLogin.Click += delegate { StartBrowserLogin(); };
+            btnBrowserLogin.Click += delegate { StartBrowserLogin(null); };
+            btnRelogin.Click += delegate
+            {
+                AccountItem sel = lstAccounts.SelectedItem as AccountItem;
+                if (sel == null)
+                {
+                    lblAccStatus.ForeColor = UiStyles.Orange;
+                    lblAccStatus.Text = "请先在列表中选择需要重新登录的账号。";
+                    return;
+                }
+                StartBrowserLogin(sel.AccountId);
+            };
             btnImport.Click += delegate
             {
                 string importedEmail;
@@ -276,7 +289,7 @@ namespace CodexQuotaAutopilot
                     return;
                 }
                 DialogResult dr = MessageBox.Show(this, "确定从本地账号库删除「" + sel.Email + "」吗？", "删除账号", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (dr == DialogResult.Yes && store.RemoveAccount(sel.Email))
+                if (dr == DialogResult.Yes && store.RemoveAccountById(sel.AccountId))
                 {
                     AccountsChanged = true;
                     ReloadAccountList();
@@ -307,6 +320,7 @@ namespace CodexQuotaAutopilot
 
         private sealed class AccountItem
         {
+            public string AccountId;
             public string Email;
             public string Display;
             public override string ToString() { return Display; }
@@ -321,13 +335,16 @@ namespace CodexQuotaAutopilot
             foreach (StoredAccount a in list)
             {
                 string alias = config.AliasFor(a.Email);
-                bool isCur = !string.IsNullOrEmpty(liveEmail) && string.Equals(a.Email, liveEmail, StringComparison.OrdinalIgnoreCase);
-                string label = (string.IsNullOrEmpty(alias) ? "" : "[" + alias + "] ") + a.Email + (string.IsNullOrEmpty(a.Plan) ? "" : " (" + a.Plan + ")") + (isCur ? " · 当前" : "");
-                lstAccounts.Items.Add(new AccountItem { Email = a.Email, Display = label });
+                bool isCur = CodexAccountStore.MatchesAccount(a, liveEmail, ws);
+                string label = (string.IsNullOrEmpty(alias) ? "" : "[" + alias + "] ") + a.Email
+                    + (string.IsNullOrEmpty(a.Plan) ? "" : " (" + a.Plan + ")")
+                    + (a.NeedsReauth ? " · 已失效" : "")
+                    + (isCur ? " · 当前" : "");
+                lstAccounts.Items.Add(new AccountItem { AccountId = a.AccountId, Email = a.Email, Display = label });
             }
         }
 
-        private void StartBrowserLogin()
+        private void StartBrowserLogin(string targetAccountId)
         {
             btnBrowserLogin.Enabled = false;
             lblAccStatus.ForeColor = UiStyles.Orange;
@@ -358,11 +375,28 @@ namespace CodexQuotaAutopilot
                             btnBrowserLogin.Enabled = true;
                             if (acc != null)
                             {
-                                store.AddOrUpdateAccount(acc);
-                                AccountsChanged = true;
-                                ReloadAccountList();
-                                lblAccStatus.ForeColor = UiStyles.Green;
-                                lblAccStatus.Text = "登录成功并已添加：" + acc.Email;
+                                if (!string.IsNullOrEmpty(targetAccountId))
+                                {
+                                    string repErr = store.ReplaceAccountTokens(targetAccountId, acc);
+                                    if (repErr != null)
+                                    {
+                                        lblAccStatus.ForeColor = UiStyles.Red;
+                                        lblAccStatus.Text = repErr;
+                                        return;
+                                    }
+                                    AccountsChanged = true;
+                                    ReloadAccountList();
+                                    lblAccStatus.ForeColor = UiStyles.Green;
+                                    lblAccStatus.Text = "已重新登录并修复：" + acc.Email;
+                                }
+                                else
+                                {
+                                    store.AddOrUpdateAccount(acc);
+                                    AccountsChanged = true;
+                                    ReloadAccountList();
+                                    lblAccStatus.ForeColor = UiStyles.Green;
+                                    lblAccStatus.Text = "登录成功并已添加：" + acc.Email;
+                                }
                             }
                             else
                             {

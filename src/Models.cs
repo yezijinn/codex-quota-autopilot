@@ -24,6 +24,7 @@ namespace CodexQuotaAutopilot
         public string Email;
         public string Plan;
         public bool IsCurrent;
+        public bool NeedsReauth;
         public TierData FiveHour = new TierData();
         public TierData Weekly = new TierData();
         public string Error;
@@ -41,12 +42,16 @@ namespace CodexQuotaAutopilot
         public string LastRefreshIso { get; set; }
         public long AuthenticatedAtUnix { get; set; }
         public string Plan { get; set; }
+        public bool NeedsReauth { get; set; }
+        public string ReauthReason { get; set; }
+        public long LastAuthFailureUtcTicks { get; set; }
     }
 
     internal class ReadResult
     {
         public List<AccountData> Accounts = new List<AccountData>();
         public string Error;
+        public string Warning;
         public bool HasQuota;
     }
 
