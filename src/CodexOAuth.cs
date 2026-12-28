@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -18,9 +19,27 @@ namespace CodexQuotaAutopilot
         private readonly List<StoredAccount> accounts = new List<StoredAccount>();
         private bool loaded;
 
-        private static string StorePath
+        private readonly string customStorePath;
+        private readonly string customAuthPath;
+
+        public CodexAccountStore()
         {
-            get { return Path.Combine(AppPaths.DataDir, "accounts.dat"); }
+        }
+
+        public CodexAccountStore(string storePath, string authPath)
+        {
+            customStorePath = storePath;
+            customAuthPath = authPath;
+        }
+
+        private string StorePath
+        {
+            get { return !string.IsNullOrEmpty(customStorePath) ? customStorePath : Path.Combine(AppPaths.DataDir, "accounts.dat"); }
+        }
+
+        private string AuthPath
+        {
+            get { return !string.IsNullOrEmpty(customAuthPath) ? customAuthPath : AppPaths.CodexAuthPath; }
         }
 
         private static long NowUnix()
@@ -74,7 +93,7 @@ namespace CodexQuotaAutopilot
                 if (loaded) return;
                 loaded = true;
                 LoadLocked();
-                if (accounts.Count == 0)
+                if (accounts.Count == 0 && string.IsNullOrEmpty(customStorePath))
                 {
                     MigrateInitialLocked();
                 }
@@ -144,7 +163,7 @@ namespace CodexQuotaAutopilot
             EnsureLoaded();
             lock (syncLock)
             {
-                Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+                Dictionary<string, object> root = ReadAuthJsonFile(AuthPath);
                 if (root == null) return false;
                 StoredAccount live = ParseAuthJson(root);
                 if (live == null || string.IsNullOrEmpty(live.Email)) return false;
@@ -196,7 +215,7 @@ namespace CodexQuotaAutopilot
             EnsureLoaded();
             lock (syncLock)
             {
-                Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+                Dictionary<string, object> root = ReadAuthJsonFile(AuthPath);
                 if (root == null) return null;
                 StoredAccount live = ParseAuthJson(root);
                 if (live == null || string.IsNullOrEmpty(live.RefreshToken)) return null;
@@ -230,7 +249,7 @@ namespace CodexQuotaAutopilot
         public string GetCurrentLiveEmail(out string liveChatGptAccountId)
         {
             liveChatGptAccountId = null;
-            Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+            Dictionary<string, object> root = ReadAuthJsonFile(AuthPath);
             if (root == null) return null;
             Dictionary<string, object> tokens = JsonHelper.GetDict(root, "tokens");
             if (tokens == null) return null;
@@ -245,21 +264,25 @@ namespace CodexQuotaAutopilot
             return null;
         }
 
-        public void AddOrUpdateAccount(StoredAccount incoming)
+        public string AddOrUpdateAccount(StoredAccount incoming)
         {
-            if (incoming == null) return;
+            if (incoming == null) return null;
             EnsureLoaded();
+            string finalId;
             lock (syncLock)
             {
-                UpsertLocked(incoming);
+                finalId = UpsertLocked(incoming);
                 SaveLocked();
             }
+            if (!string.IsNullOrEmpty(finalId)) CodexQuotaClient.ClearAccountState(finalId);
+            return finalId;
         }
 
         public string ReplaceAccountTokens(string targetAccountId, StoredAccount fresh)
         {
             if (string.IsNullOrEmpty(targetAccountId) || fresh == null) return "参数无效。";
             EnsureLoaded();
+            StoredAccount snapshotAfter = null;
             lock (syncLock)
             {
                 int idx = accounts.FindIndex(a => string.Equals(a.AccountId, targetAccountId, StringComparison.OrdinalIgnoreCase));
@@ -279,14 +302,28 @@ namespace CodexQuotaAutopilot
                 existing.RefreshToken = fresh.RefreshToken;
                 if (!string.IsNullOrEmpty(fresh.IdToken)) existing.IdToken = fresh.IdToken;
                 if (!string.IsNullOrEmpty(fresh.ChatGptAccountId)) existing.ChatGptAccountId = fresh.ChatGptAccountId;
+                if (!string.IsNullOrEmpty(fresh.Plan)) existing.Plan = fresh.Plan;
                 existing.TokenExpiresUtcTicks = fresh.TokenExpiresUtcTicks;
                 existing.LastRefreshIso = fresh.LastRefreshIso;
                 existing.NeedsReauth = false;
                 existing.ReauthReason = null;
                 existing.LastAuthFailureUtcTicks = 0;
                 SaveLocked();
-                return null;
+                snapshotAfter = Clone(existing);
             }
+            CodexQuotaClient.ClearAccountState(targetAccountId);
+            // 若 ~/.codex/auth.json 当前正好是该账号，同步把新令牌写回磁盘，避免留着旧的失效令牌
+            try
+            {
+                Dictionary<string, object> root = ReadAuthJsonFile(AuthPath);
+                StoredAccount live = root != null ? ParseAuthJson(root) : null;
+                if (live != null && snapshotAfter != null && MatchesAccount(snapshotAfter, live.Email, live.ChatGptAccountId))
+                {
+                    WriteAuthJsonAtomic(snapshotAfter, AuthPath);
+                }
+            }
+            catch { }
+            return null;
         }
 
         public void MarkNeedsReauth(string accountId, string reason)
@@ -356,7 +393,7 @@ namespace CodexQuotaAutopilot
                 return;
             try
             {
-                Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+                Dictionary<string, object> root = ReadAuthJsonFile(AuthPath);
                 if (root == null) return;
                 StoredAccount live = ParseAuthJson(root);
                 if (live == null || !MatchesAccount(refreshed, live.Email, live.ChatGptAccountId)) return;
@@ -365,7 +402,7 @@ namespace CodexQuotaAutopilot
                 string prevRt = (previousRefreshToken ?? "").Trim();
                 if (!string.IsNullOrEmpty(prevRt) && liveRt == prevRt)
                 {
-                    WriteAuthJsonAtomic(refreshed);
+                    WriteAuthJsonAtomic(refreshed, AuthPath);
                 }
             }
             catch
@@ -377,35 +414,41 @@ namespace CodexQuotaAutopilot
         {
             if (string.IsNullOrEmpty(accountId)) return false;
             EnsureLoaded();
+            bool removed;
             lock (syncLock)
             {
                 int idx = accounts.FindIndex(a => string.Equals(a.AccountId, accountId, StringComparison.OrdinalIgnoreCase));
                 if (idx < 0) return false;
                 accounts.RemoveAt(idx);
                 SaveLocked();
-                return true;
+                removed = true;
             }
+            if (removed) CodexQuotaClient.ClearAccountState(accountId);
+            return removed;
         }
 
         public bool RemoveAccount(string email)
         {
             if (string.IsNullOrEmpty(email)) return false;
             EnsureLoaded();
+            string removedId = null;
             lock (syncLock)
             {
                 int idx = accounts.FindIndex(a => string.Equals(a.Email, email, StringComparison.OrdinalIgnoreCase));
                 if (idx < 0) return false;
+                removedId = accounts[idx].AccountId;
                 accounts.RemoveAt(idx);
                 SaveLocked();
-                return true;
             }
+            if (!string.IsNullOrEmpty(removedId)) CodexQuotaClient.ClearAccountState(removedId);
+            return true;
         }
 
         public string ImportCurrentAuthJson(out string importedEmail)
         {
             importedEmail = null;
             EnsureLoaded();
-            Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+            Dictionary<string, object> root = ReadAuthJsonFile(AuthPath);
             if (root == null) return "未找到或无法读取 ~/.codex/auth.json。";
             StoredAccount acc = ParseAuthJson(root);
             if (acc == null || (string.IsNullOrEmpty(acc.RefreshToken) && string.IsNullOrEmpty(acc.AccessToken)))
@@ -414,11 +457,14 @@ namespace CodexQuotaAutopilot
                 return "无法从 id_token 中解析账号邮箱。";
             acc.NeedsReauth = false;
             acc.ReauthReason = null;
+            acc.LastAuthFailureUtcTicks = 0;
+            string finalId;
             lock (syncLock)
             {
-                UpsertLocked(acc);
+                finalId = UpsertLocked(acc);
                 SaveLocked();
             }
+            if (!string.IsNullOrEmpty(finalId)) CodexQuotaClient.ClearAccountState(finalId);
             importedEmail = acc.Email;
             return null;
         }
@@ -465,7 +511,7 @@ namespace CodexQuotaAutopilot
 
             try
             {
-                WriteAuthJsonAtomic(target);
+                WriteAuthJsonAtomic(target, AuthPath);
                 return null;
             }
             catch (Exception ex)
@@ -474,7 +520,7 @@ namespace CodexQuotaAutopilot
             }
         }
 
-        private static void WriteAuthJsonAtomic(StoredAccount target)
+        private static void WriteAuthJsonAtomic(StoredAccount target, string authPath = null)
         {
             string lastRefresh = !string.IsNullOrEmpty(target.LastRefreshIso)
                 ? target.LastRefreshIso
@@ -493,25 +539,26 @@ namespace CodexQuotaAutopilot
             payload["tokens"] = tokens;
 
             string json = JsonHelper.Serialize(payload);
-            Directory.CreateDirectory(AppPaths.CodexDir);
-            string authPath = AppPaths.CodexAuthPath;
-            string tmp = authPath + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
+            string targetPath = !string.IsNullOrEmpty(authPath) ? authPath : AppPaths.CodexAuthPath;
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = targetPath + ".tmp." + Guid.NewGuid().ToString("N").Substring(0, 8);
             File.WriteAllText(tmp, json, new UTF8Encoding(false));
-            if (File.Exists(authPath))
+            if (File.Exists(targetPath))
             {
                 try
                 {
-                    File.Replace(tmp, authPath, null);
+                    File.Replace(tmp, targetPath, null);
                 }
                 catch
                 {
-                    File.Delete(authPath);
-                    File.Move(tmp, authPath);
+                    File.Delete(targetPath);
+                    File.Move(tmp, targetPath);
                 }
             }
             else
             {
-                File.Move(tmp, authPath);
+                File.Move(tmp, targetPath);
             }
         }
 
@@ -528,7 +575,7 @@ namespace CodexQuotaAutopilot
 
         private void SyncFromLiveAuthLocked()
         {
-            Dictionary<string, object> root = ReadAuthJsonFile(AppPaths.CodexAuthPath);
+            Dictionary<string, object> root = ReadAuthJsonFile(AuthPath);
             if (root == null) return;
             StoredAccount live = ParseAuthJson(root);
             if (live == null || string.IsNullOrEmpty(live.Email)) return;
@@ -576,7 +623,7 @@ namespace CodexQuotaAutopilot
                 && !string.Equals(existing.RefreshToken, live.RefreshToken, StringComparison.Ordinal))
             {
                 // 看板刚完成刷新而磁盘 auth.json 还是旧代：把最新令牌写回磁盘，避免 Codex 拿旧 token 触发 refresh_token_reused
-                try { WriteAuthJsonAtomic(existing); } catch { }
+                try { WriteAuthJsonAtomic(existing, AuthPath); } catch { }
             }
 
             if (string.IsNullOrEmpty(existing.ChatGptAccountId) && !string.IsNullOrEmpty(live.ChatGptAccountId))
@@ -640,7 +687,7 @@ namespace CodexQuotaAutopilot
             if (migrated) SaveLocked();
         }
 
-        private void UpsertLocked(StoredAccount incoming)
+        private string UpsertLocked(StoredAccount incoming)
         {
             int idx = -1;
             if (!string.IsNullOrEmpty(incoming.AccountId))
@@ -654,7 +701,9 @@ namespace CodexQuotaAutopilot
             if (idx >= 0)
             {
                 StoredAccount cur = accounts[idx];
-                if (!string.IsNullOrEmpty(incoming.AccountId)) cur.AccountId = incoming.AccountId;
+                // 保留原有 AccountId，确保刷新锁、退避状态与 UI 选中项始终稳定一致
+                if (string.IsNullOrEmpty(cur.AccountId))
+                    cur.AccountId = !string.IsNullOrEmpty(incoming.AccountId) ? incoming.AccountId : Guid.NewGuid().ToString("N");
                 if (!string.IsNullOrEmpty(incoming.ChatGptAccountId)) cur.ChatGptAccountId = incoming.ChatGptAccountId;
                 if (!string.IsNullOrEmpty(incoming.AccessToken))
                 {
@@ -669,12 +718,14 @@ namespace CodexQuotaAutopilot
                 cur.NeedsReauth = incoming.NeedsReauth;
                 cur.ReauthReason = incoming.ReauthReason;
                 cur.LastAuthFailureUtcTicks = incoming.LastAuthFailureUtcTicks;
+                return cur.AccountId;
             }
             else
             {
                 if (string.IsNullOrEmpty(incoming.AccountId)) incoming.AccountId = Guid.NewGuid().ToString("N");
                 if (incoming.AuthenticatedAtUnix <= 0) incoming.AuthenticatedAtUnix = NowUnix();
                 accounts.Add(Clone(incoming));
+                return incoming.AccountId;
             }
         }
 
@@ -787,8 +838,19 @@ namespace CodexQuotaAutopilot
             acc.IdToken = idToken;
             acc.LastRefreshIso = JsonHelper.GetString(root, "last_refresh");
             acc.TokenExpiresUtcTicks = ParseJwtExpUtc(access).Ticks;
+            acc.Plan = ExtractPlanLabel(idToken);
             acc.AuthenticatedAtUnix = NowUnix();
             return acc;
+        }
+
+        public static string ExtractPlanLabel(string jwt)
+        {
+            Dictionary<string, object> claims = JsonHelper.DecodeJwtPayload(jwt);
+            if (claims == null) return null;
+            Dictionary<string, object> authClaim = JsonHelper.GetDict(claims, "https://api.openai.com/auth");
+            string rawPlan = authClaim != null ? JsonHelper.GetString(authClaim, "chatgpt_plan_type") : null;
+            if (string.IsNullOrEmpty(rawPlan)) rawPlan = JsonHelper.GetString(claims, "chatgpt_plan_type");
+            return CodexQuotaClient.MapPlanLabel(rawPlan);
         }
 
         public static string ExtractChatGptAccountId(string jwt)
@@ -1057,85 +1119,193 @@ namespace CodexQuotaAutopilot
             }
         }
 
-        public static StoredAccount LoginWithBrowser(Action<string> onStatus, ManualResetEvent cancelEvent, out string error)
+        public static bool ReceiveLoopbackCallback(int port, string expectedState, Action onListening, ManualResetEvent cancelEvent, int timeoutSeconds, out string authCode, out string error)
         {
+            authCode = null;
             error = null;
-            HttpListener listener = new HttpListener();
+            TcpListener listener = null;
             try
             {
-                listener.Prefixes.Add("http://localhost:1455/auth/callback/");
+                listener = new TcpListener(IPAddress.Loopback, port);
                 listener.Start();
             }
             catch (Exception ex)
             {
-                error = "无法监听 localhost:1455（可能正有其他 Codex 登录在进行）：" + ex.Message;
-                return null;
+                error = "无法监听 127.0.0.1:" + port + "（可能正有其他 Codex 登录在进行）：" + ex.Message;
+                return false;
             }
 
             try
             {
-                string verifier = RandomBase64Url(32);
-                string challenge = Base64UrlSha256(verifier);
-                string state = RandomBase64Url(24);
-                string url = AuthorizeEndpoint +
-                    "?response_type=code" +
-                    "&client_id=" + Uri.EscapeDataString(ClientId) +
-                    "&redirect_uri=" + Uri.EscapeDataString(RedirectUri) +
-                    "&scope=" + Uri.EscapeDataString("openid profile email offline_access api.connectors.read api.connectors.invoke") +
-                    "&code_challenge=" + Uri.EscapeDataString(challenge) +
-                    "&code_challenge_method=S256" +
-                    "&state=" + Uri.EscapeDataString(state) +
-                    "&id_token_add_organizations=true" +
-                    "&codex_cli_simplified_flow=true" +
-                    "&originator=" + Uri.EscapeDataString(Originator);
-
-                if (onStatus != null) onStatus("正在打开浏览器进行 OpenAI 授权…");
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-
-                string authCode = null;
-                DateTime deadline = DateTime.Now.AddMinutes(5);
-                IAsyncResult ar = listener.BeginGetContext(null, null);
+                if (onListening != null) onListening();
+                DateTime deadline = DateTime.Now.AddSeconds(timeoutSeconds);
                 while (DateTime.Now < deadline)
                 {
                     if (cancelEvent != null && cancelEvent.WaitOne(0))
                     {
                         error = "已取消登录";
-                        return null;
+                        return false;
                     }
-                    if (!ar.AsyncWaitHandle.WaitOne(200)) continue;
-                    HttpListenerContext ctx = listener.EndGetContext(ar);
-                    string qState = ctx.Request.QueryString["state"];
-                    string qCode = ctx.Request.QueryString["code"];
-                    string qErr = ctx.Request.QueryString["error"];
-
-                    if (qState != state)
+                    if (!listener.Pending())
                     {
-                        WriteHtml(ctx.Response, 400, "<html><meta charset='utf-8'><body><h3>授权参数无效，请关闭此页并重试。</h3></body></html>");
-                        ar = listener.BeginGetContext(null, null);
+                        Thread.Sleep(100);
                         continue;
                     }
-                    if (!string.IsNullOrEmpty(qErr))
-                    {
-                        WriteHtml(ctx.Response, 200, "<html><meta charset='utf-8'><body><h3>授权被拒绝，请返回看板重试。</h3></body></html>");
-                        error = "浏览器授权被拒绝：" + qErr;
-                        return null;
-                    }
-                    if (!string.IsNullOrEmpty(qCode))
-                    {
-                        authCode = qCode;
-                        WriteHtml(ctx.Response, 200, "<html><meta charset='utf-8'><body><h3>授权成功！请关闭此窗口并返回 CodexQuotaAutopilot。</h3></body></html>");
-                        break;
-                    }
-                    WriteHtml(ctx.Response, 400, "<html><meta charset='utf-8'><body><h3>缺少授权码。</h3></body></html>");
-                    ar = listener.BeginGetContext(null, null);
-                }
 
-                if (string.IsNullOrEmpty(authCode))
+                    using (TcpClient client = listener.AcceptTcpClient())
+                    {
+                        client.ReceiveTimeout = 5000;
+                        client.SendTimeout = 5000;
+                        NetworkStream stream = client.GetStream();
+                        string reqLine = ReadHttpRequestLine(stream);
+                        if (string.IsNullOrEmpty(reqLine))
+                        {
+                            WriteTcpHtml(stream, 400, "Bad Request", "<html><meta charset='utf-8'><body><h3>无效请求。</h3></body></html>");
+                            continue;
+                        }
+
+                        string[] parts = reqLine.Split(' ');
+                        string target = parts.Length >= 2 ? parts[1] : "/";
+                        int qIdx = target.IndexOf('?');
+                        string path = qIdx >= 0 ? target.Substring(0, qIdx) : target;
+                        string query = qIdx >= 0 ? target.Substring(qIdx + 1) : "";
+
+                        if (!string.Equals(path, "/auth/callback", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(path, "/auth/callback/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            WriteTcpHtml(stream, 404, "Not Found", "<html><meta charset='utf-8'><body><h3>未找到回调路径。</h3></body></html>");
+                            continue;
+                        }
+
+                        Dictionary<string, string> qs = ParseQueryString(query);
+                        string qState, qCode, qErr;
+                        qs.TryGetValue("state", out qState);
+                        qs.TryGetValue("code", out qCode);
+                        qs.TryGetValue("error", out qErr);
+
+                        if (qState != expectedState)
+                        {
+                            WriteTcpHtml(stream, 400, "Bad Request", "<html><meta charset='utf-8'><body><h3>授权参数无效，请关闭此页并重试。</h3></body></html>");
+                            continue;
+                        }
+                        if (!string.IsNullOrEmpty(qErr))
+                        {
+                            WriteTcpHtml(stream, 200, "OK", "<html><meta charset='utf-8'><body><h3>授权被拒绝，请返回看板重试。</h3></body></html>");
+                            error = "浏览器授权被拒绝：" + qErr;
+                            return false;
+                        }
+                        if (!string.IsNullOrEmpty(qCode))
+                        {
+                            authCode = qCode;
+                            WriteTcpHtml(stream, 200, "OK", "<html><meta charset='utf-8'><body><h3>授权成功！请关闭此窗口并返回 CodexQuotaAutopilot。</h3></body></html>");
+                            return true;
+                        }
+                        WriteTcpHtml(stream, 400, "Bad Request", "<html><meta charset='utf-8'><body><h3>缺少授权码。</h3></body></html>");
+                    }
+                }
+                error = "等待浏览器授权超时。";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { listener.Stop(); } catch { }
+            }
+        }
+
+        private static string ReadHttpRequestLine(NetworkStream stream)
+        {
+            byte[] buf = new byte[8192];
+            int total = 0;
+            while (total < buf.Length)
+            {
+                int n = stream.Read(buf, total, buf.Length - total);
+                if (n <= 0) break;
+                total += n;
+                string s = Encoding.ASCII.GetString(buf, 0, total);
+                int nl = s.IndexOf("\r\n", StringComparison.Ordinal);
+                if (nl >= 0) return s.Substring(0, nl);
+                nl = s.IndexOf('\n');
+                if (nl >= 0) return s.Substring(0, nl);
+            }
+            return null;
+        }
+
+        private static Dictionary<string, string> ParseQueryString(string query)
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (string.IsNullOrEmpty(query)) return map;
+            foreach (string pair in query.Split('&'))
+            {
+                if (string.IsNullOrEmpty(pair)) continue;
+                int eq = pair.IndexOf('=');
+                string k = eq >= 0 ? pair.Substring(0, eq) : pair;
+                string v = eq >= 0 ? pair.Substring(eq + 1) : "";
+                k = Uri.UnescapeDataString(k.Replace('+', ' '));
+                v = Uri.UnescapeDataString(v.Replace('+', ' '));
+                map[k] = v;
+            }
+            return map;
+        }
+
+        private static void WriteTcpHtml(NetworkStream stream, int code, string reason, string html)
+        {
+            try
+            {
+                byte[] body = Encoding.UTF8.GetBytes(html);
+                string header =
+                    "HTTP/1.1 " + code + " " + reason + "\r\n" +
+                    "Content-Type: text/html; charset=utf-8\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "Connection: close\r\n" +
+                    "Content-Length: " + body.Length + "\r\n\r\n";
+                byte[] hb = Encoding.ASCII.GetBytes(header);
+                stream.Write(hb, 0, hb.Length);
+                stream.Write(body, 0, body.Length);
+                stream.Flush();
+            }
+            catch { }
+        }
+
+        public static StoredAccount LoginWithBrowser(Action<string> onStatus, ManualResetEvent cancelEvent, out string error)
+        {
+            error = null;
+            string verifier = RandomBase64Url(32);
+            string challenge = Base64UrlSha256(verifier);
+            string state = RandomBase64Url(24);
+            string url = AuthorizeEndpoint +
+                "?response_type=code" +
+                "&client_id=" + Uri.EscapeDataString(ClientId) +
+                "&redirect_uri=" + Uri.EscapeDataString(RedirectUri) +
+                "&scope=" + Uri.EscapeDataString("openid profile email offline_access api.connectors.read api.connectors.invoke") +
+                "&code_challenge=" + Uri.EscapeDataString(challenge) +
+                "&code_challenge_method=S256" +
+                "&state=" + Uri.EscapeDataString(state) +
+                "&id_token_add_organizations=true" +
+                "&codex_cli_simplified_flow=true" +
+                "&originator=" + Uri.EscapeDataString(Originator);
+
+            string authCode;
+            bool ok = ReceiveLoopbackCallback(
+                1455,
+                state,
+                delegate
                 {
-                    error = "等待浏览器授权超时（5 分钟）。";
-                    return null;
-                }
+                    if (onStatus != null) onStatus("正在打开浏览器进行 OpenAI 授权…");
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                },
+                cancelEvent,
+                300,
+                out authCode,
+                out error);
+            if (!ok) return null;
 
+            try
+            {
                 if (onStatus != null) onStatus("正在交换登录令牌…");
                 string form =
                     "grant_type=authorization_code" +
@@ -1178,6 +1348,7 @@ namespace CodexQuotaAutopilot
                 acc.AccessToken = access;
                 acc.RefreshToken = refresh.Trim();
                 acc.IdToken = idToken;
+                acc.Plan = CodexAccountStore.ExtractPlanLabel(idToken);
                 acc.TokenExpiresUtcTicks = CodexAccountStore.ParseJwtExpUtc(access).Ticks;
                 acc.LastRefreshIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", CultureInfo.InvariantCulture);
                 acc.AuthenticatedAtUnix = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
@@ -1187,11 +1358,6 @@ namespace CodexQuotaAutopilot
             {
                 error = ex.Message;
                 return null;
-            }
-            finally
-            {
-                try { listener.Stop(); } catch { }
-                try { listener.Close(); } catch { }
             }
         }
 
@@ -1532,6 +1698,17 @@ namespace CodexQuotaAutopilot
             }
         }
 
+        public static void ClearAccountState(string accountId)
+        {
+            if (string.IsNullOrEmpty(accountId)) return;
+            lock (StateLock)
+            {
+                BackoffUntilUtc.Remove(accountId);
+                BackoffLevel.Remove(accountId);
+                LastGoodCache.Remove(accountId);
+            }
+        }
+
         private static void ClearBackoff(string key)
         {
             lock (StateLock)
@@ -1677,6 +1854,12 @@ namespace CodexQuotaAutopilot
                         data.FiveHour.Remaining = 0;
                     }
                 }
+            }
+            if (string.Equals(data.Plan, "Free", StringComparison.OrdinalIgnoreCase))
+            {
+                data.FiveHour.Exhausted = true;
+                if (string.IsNullOrEmpty(data.Error))
+                    data.Error = "免费账号（无额度）";
             }
         }
 

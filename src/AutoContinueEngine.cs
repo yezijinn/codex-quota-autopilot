@@ -316,9 +316,12 @@ namespace CodexQuotaAutopilot
                 SaveCooldown(cooldown);
                 needSwitch = true;
             }
-            else if (IsAccountExhaustedApi(current))
+            else if (IsAccountUnusableOrExhausted(current))
             {
-                Log("步骤2：API 数据显示当前账号 " + Label(current) + " 的 5 小时额度已用完，进入切号");
+                string reason = IsFreePlan(current)
+                    ? "免费账号（无额度）"
+                    : (current.NeedsReauth ? "登录已失效" : (!string.IsNullOrEmpty(current.Error) ? current.Error : "额度已用完"));
+                Log("步骤2：当前账号 " + Label(current) + " 不可用（" + reason + "），直接进入切号");
                 needSwitch = true;
             }
 
@@ -393,17 +396,17 @@ namespace CodexQuotaAutopilot
                 long cdEnd;
                 cooldown.TryGetValue(origEmail, out cdEnd);
 
-                if (curNow != null && string.Equals(curNow.Email, current.Email, StringComparison.OrdinalIgnoreCase)
-                    && !IsAccountExhaustedApi(curNow) && cdEnd <= nowTs)
+                if (curNow != null && IsSameAccount(curNow, current)
+                    && !IsAccountUnusableOrExhausted(curNow) && cdEnd <= nowTs)
                 {
                     Log("步骤3：等待期间当前账号 " + Label(curNow) + " 的 5 小时额度已恢复，回到步骤2继续使用");
                     return;
                 }
 
-                chosen = ChooseNextAccount(accounts, current.Email, cooldown, nowTs);
+                chosen = ChooseNextAccount(accounts, current, cooldown, nowTs);
                 if (chosen != null) break;
 
-                Log("步骤3：当前没有可用账号（其他账号均在冷却或 5 小时额度已用完），继续等待，绝不单纯结束 Codex");
+                Log("步骤3：当前没有可用账号（其他账号失效、报错、为免费账号、冷却中或无额度），继续等待，绝不单纯结束 Codex");
                 if (!SleepWhileCodexRunning(30, cfg, "步骤3：等待出现可用账号")) return;
             }
 
@@ -991,15 +994,41 @@ namespace CodexQuotaAutopilot
             return null;
         }
 
-        private static bool IsAccountExhaustedApi(AccountData acc)
+        internal static bool IsFreePlan(AccountData acc)
         {
-            if (acc == null || acc.FiveHour == null) return false;
-            if (acc.FiveHour.Exhausted) return true;
-            if (acc.FiveHour.HasData && (acc.FiveHour.Used >= 99.5 || acc.FiveHour.Remaining <= 0.5)) return true;
+            return acc != null && string.Equals((acc.Plan ?? "").Trim(), "Free", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsSameAccount(AccountData a, AccountData b)
+        {
+            if (a == null || b == null) return false;
+            if (!string.IsNullOrEmpty(a.AccountId) && !string.IsNullOrEmpty(b.AccountId))
+                return string.Equals(a.AccountId, b.AccountId, StringComparison.OrdinalIgnoreCase);
+            if (!string.Equals(a.Email, b.Email, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.IsNullOrEmpty(a.ChatGptAccountId) && !string.IsNullOrEmpty(b.ChatGptAccountId))
+                return string.Equals(a.ChatGptAccountId, b.ChatGptAccountId, StringComparison.OrdinalIgnoreCase);
+            return true;
+        }
+
+        internal static bool IsAccountUnusableOrExhausted(AccountData acc)
+        {
+            if (acc == null) return true;
+            if (acc.NeedsReauth) return true;
+            if (!string.IsNullOrEmpty(acc.Error)) return true;
+            if (IsFreePlan(acc)) return true;
+            if (acc.FiveHour == null || !acc.FiveHour.HasData) return true;
+            if (acc.FiveHour.Exhausted || acc.FiveHour.Used >= 99.5 || acc.FiveHour.Remaining <= 0.5) return true;
+            if (acc.Weekly != null && acc.Weekly.HasData && (acc.Weekly.Exhausted || acc.Weekly.Used >= 99.5 || acc.Weekly.Remaining <= 0.5))
+                return true;
             return false;
         }
 
-        private static AccountData ChooseNextAccount(List<AccountData> accounts, string currentEmail, Dictionary<string, long> cooldown, long nowUnix)
+        private static bool IsAccountExhaustedApi(AccountData acc)
+        {
+            return IsAccountUnusableOrExhausted(acc);
+        }
+
+        internal static AccountData ChooseNextAccount(List<AccountData> accounts, AccountData current, Dictionary<string, long> cooldown, long nowUnix)
         {
             if (accounts == null) return null;
             AccountData best = null;
@@ -1007,12 +1036,10 @@ namespace CodexQuotaAutopilot
             foreach (AccountData acc in accounts)
             {
                 if (acc == null || string.IsNullOrEmpty(acc.Email)) continue;
-                if (acc.NeedsReauth) continue;
-                if (string.Equals(acc.Email, currentEmail, StringComparison.OrdinalIgnoreCase)) continue;
+                if (IsSameAccount(acc, current)) continue;
                 long cd;
-                if (cooldown.TryGetValue(acc.Email.ToLowerInvariant(), out cd) && cd > nowUnix) continue;
-                if (acc.FiveHour == null || !acc.FiveHour.HasData) continue;
-                if (IsAccountExhaustedApi(acc)) continue;
+                if (cooldown != null && cooldown.TryGetValue(acc.Email.ToLowerInvariant(), out cd) && cd > nowUnix) continue;
+                if (IsAccountUnusableOrExhausted(acc)) continue;
                 DateTime rt = acc.FiveHour.ResetAt.HasValue ? acc.FiveHour.ResetAt.Value : DateTime.MaxValue;
                 if (best == null || rt < bestReset)
                 {

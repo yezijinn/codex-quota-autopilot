@@ -120,6 +120,10 @@ namespace CodexQuotaAutopilot
         private ListBox lstAccounts;
         private Label lblAccStatus;
         private Button btnBrowserLogin;
+        private Button btnRelogin;
+        private Button btnImport;
+        private Button btnDelete;
+        private bool loginInProgress;
         private string currentFile;
         private readonly CodexAccountStore store;
         private readonly WidgetConfig config;
@@ -137,7 +141,7 @@ namespace CodexQuotaAutopilot
             MinimizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(520, 560);
+            ClientSize = new Size(520, 578);
             BackColor = UiStyles.Bg;
             ForeColor = UiStyles.TextMain;
             Font = new Font("Microsoft YaHei UI", 9f);
@@ -211,9 +215,9 @@ namespace CodexQuotaAutopilot
             Controls.Add(lstAccounts);
 
             btnBrowserLogin = UiStyles.MakeButton("浏览器添加账号", 16, 434, 120, 30);
-            Button btnRelogin = UiStyles.MakeButton("重新登录选中", 142, 434, 114, 30);
-            Button btnImport = UiStyles.MakeButton("导入当前登录", 262, 434, 118, 30);
-            Button btnDelete = UiStyles.MakeButton("删除选中", 386, 434, 118, 30);
+            btnRelogin = UiStyles.MakeButton("重新登录选中", 142, 434, 114, 30);
+            btnImport = UiStyles.MakeButton("导入当前登录", 262, 434, 118, 30);
+            btnDelete = UiStyles.MakeButton("删除选中", 386, 434, 118, 30);
             Controls.Add(btnBrowserLogin);
             Controls.Add(btnRelogin);
             Controls.Add(btnImport);
@@ -221,12 +225,13 @@ namespace CodexQuotaAutopilot
 
             lblAccStatus = new Label();
             lblAccStatus.Text = "";
-            lblAccStatus.SetBounds(16, 472, 488, 22);
+            lblAccStatus.AutoSize = false;
+            lblAccStatus.SetBounds(16, 472, 488, 40);
             lblAccStatus.ForeColor = UiStyles.Orange;
             Controls.Add(lblAccStatus);
 
-            Button btnSave = UiStyles.MakeButton("保存", 314, 514, 90, 30);
-            Button btnCancel = UiStyles.MakeButton("取消", 414, 514, 90, 30);
+            Button btnSave = UiStyles.MakeButton("保存", 314, 530, 90, 30);
+            Button btnCancel = UiStyles.MakeButton("取消", 414, 530, 90, 30);
             Controls.Add(btnSave);
             Controls.Add(btnCancel);
 
@@ -250,9 +255,14 @@ namespace CodexQuotaAutopilot
             btnConfig.Click += delegate { OpenLocalFile("config.json"); };
             btnContinue.Click += delegate { OpenLocalFile("continue.txt"); };
 
-            btnBrowserLogin.Click += delegate { StartBrowserLogin(null); };
+            btnBrowserLogin.Click += delegate
+            {
+                if (loginInProgress) { CancelBrowserLogin(); return; }
+                StartBrowserLogin(null, btnBrowserLogin, "浏览器添加账号");
+            };
             btnRelogin.Click += delegate
             {
+                if (loginInProgress) { CancelBrowserLogin(); return; }
                 AccountItem sel = lstAccounts.SelectedItem as AccountItem;
                 if (sel == null)
                 {
@@ -260,7 +270,7 @@ namespace CodexQuotaAutopilot
                     lblAccStatus.Text = "请先在列表中选择需要重新登录的账号。";
                     return;
                 }
-                StartBrowserLogin(sel.AccountId);
+                StartBrowserLogin(sel.AccountId, btnRelogin, "重新登录选中");
             };
             btnImport.Click += delegate
             {
@@ -344,11 +354,44 @@ namespace CodexQuotaAutopilot
             }
         }
 
-        private void StartBrowserLogin(string targetAccountId)
+        private void CancelBrowserLogin()
         {
-            btnBrowserLogin.Enabled = false;
+            try
+            {
+                if (loginCancel != null) loginCancel.Set();
+                lblAccStatus.ForeColor = UiStyles.Orange;
+                lblAccStatus.Text = "正在取消登录并释放端口…";
+            }
+            catch { }
+        }
+
+        private void SetAccountButtonsState(bool busy, Button activeBtn)
+        {
+            loginInProgress = busy;
+            if (busy)
+            {
+                btnBrowserLogin.Enabled = (activeBtn == btnBrowserLogin);
+                btnRelogin.Enabled = (activeBtn == btnRelogin);
+                btnImport.Enabled = false;
+                btnDelete.Enabled = false;
+                if (activeBtn != null) activeBtn.Text = "取消登录";
+            }
+            else
+            {
+                btnBrowserLogin.Enabled = true;
+                btnRelogin.Enabled = true;
+                btnImport.Enabled = true;
+                btnDelete.Enabled = true;
+                btnBrowserLogin.Text = "浏览器添加账号";
+                btnRelogin.Text = "重新登录选中";
+            }
+        }
+
+        private void StartBrowserLogin(string targetAccountId, Button triggerBtn, string originalText)
+        {
+            SetAccountButtonsState(true, triggerBtn);
             lblAccStatus.ForeColor = UiStyles.Orange;
-            lblAccStatus.Text = "正在启动本地回调并打开浏览器…";
+            lblAccStatus.Text = "正在启动本地回调 (127.0.0.1:1455) 并打开浏览器…";
             loginCancel = new ManualResetEvent(false);
 
             Thread t = new Thread(delegate()
@@ -372,7 +415,7 @@ namespace CodexQuotaAutopilot
                     {
                         BeginInvoke((MethodInvoker)delegate
                         {
-                            btnBrowserLogin.Enabled = true;
+                            SetAccountButtonsState(false, null);
                             if (acc != null)
                             {
                                 if (!string.IsNullOrEmpty(targetAccountId))

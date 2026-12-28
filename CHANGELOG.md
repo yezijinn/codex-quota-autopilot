@@ -2,6 +2,17 @@
 
 本项目变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.1.1] - 2026-12-28
+
+### Fixed
+- **浏览器登录回调加固**：从 `HttpListener` 切换为无需管理员权限的 `TcpListener(127.0.0.1, 1455)`，兼容 `/auth/callback` 与 `/auth/callback/`，支持点击「取消登录」即时中断并释放 1455 端口。
+- **AccountId 稳定性与退避清理**：`UpsertLocked` 命中已有账号时保留原 `AccountId`；添加、重新登录、导入、删除后立即清理对应退避状态与缓存，并在 `ReplaceAccountTokens` 时同步回写当前活跃 `~/.codex/auth.json`。
+- **界面即时刷新与套餐解析**：设置保存/变更账号后跳过 10 秒防抖强制补刷；导入和登录自动解析 `Plan` 套餐标签；扩大账号状态提示区为两行高度。
+
+### Added
+- **自动排除不可用账号（含免费账号视作无额度）**：自动续跑/切号统一排除失效、报错、`Free` 免费账号、5 小时或每周额度耗尽及冷却中账号，仅在健康可用账号中选择最快重置的一个；看板中 `Free` 账号明确显示「免费账号（无额度）」。
+- 新增 `--test-account-ops` 沙箱端到端自检参数，覆盖 1455 回调、4 个账号管理按钮核心路径与自动排除逻辑。
+
 ## [2.1.0] - 2026-12-28
 
 ### Added

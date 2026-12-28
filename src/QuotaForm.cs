@@ -639,10 +639,15 @@ namespace CodexQuotaAutopilot
             }
         }
 
-        private void StartRefresh(bool isManual)
+        private void StartRefresh(bool isManual, bool bypassDebounce = false)
         {
-            if (loading || actionBusy) return;
-            if (isManual)
+            if (actionBusy) return;
+            if (loading)
+            {
+                if (bypassDebounce) pendingRefreshAfterAction = true;
+                return;
+            }
+            if (isManual && !bypassDebounce)
             {
                 double elapsed = (DateTime.Now - lastManualRefresh).TotalSeconds;
                 if (elapsed < 10.0)
@@ -717,7 +722,7 @@ namespace CodexQuotaAutopilot
                 }
                 if (dlg.AccountsChanged)
                 {
-                    StartRefresh(true);
+                    StartRefresh(true, true);
                 }
                 Invalidate();
             }
@@ -793,8 +798,16 @@ namespace CodexQuotaAutopilot
             Color color;
             if (t != null && t.HasData)
             {
-                valText = "已用 " + FormatPercent(t.Used) + "% · 剩余 " + FormatPercent(t.Remaining) + "%";
-                color = TierColor(t);
+                if (string.Equals(label, "5 小时", StringComparison.Ordinal) && !string.IsNullOrEmpty(err))
+                {
+                    valText = err;
+                    color = UiStyles.Red;
+                }
+                else
+                {
+                    valText = "已用 " + FormatPercent(t.Used) + "% · 剩余 " + FormatPercent(t.Remaining) + "%";
+                    color = TierColor(t);
+                }
             }
             else if (!string.IsNullOrEmpty(err))
             {
@@ -911,7 +924,10 @@ namespace CodexQuotaAutopilot
                 }
 
                 DrawSwitchCell(g, sw, acc.IsCurrent, hoverSwitchIndex == i);
-                DrawTierRow(g, SideMargin, row1Y, "5 小时", acc.FiveHour, acc.Error);
+                string fhErr = !string.IsNullOrEmpty(acc.Error)
+                    ? acc.Error
+                    : (AutoContinueEngine.IsFreePlan(acc) ? "免费账号（无额度）" : null);
+                DrawTierRow(g, SideMargin, row1Y, "5 小时", acc.FiveHour, fhErr);
                 DrawTierRow(g, SideMargin, row2Y, "每周", acc.Weekly, null);
             }
         }
