@@ -324,7 +324,11 @@ namespace CodexQuotaAutopilot
             };
             FormClosing += delegate
             {
-                if (loginCancel != null) loginCancel.Set();
+                if (loginCancel != null) { try { loginCancel.Set(); } catch { } }
+            };
+            FormClosed += delegate
+            {
+                if (loginCancel != null) { try { loginCancel.Dispose(); } catch { } loginCancel = null; }
             };
         }
 
@@ -392,6 +396,7 @@ namespace CodexQuotaAutopilot
             SetAccountButtonsState(true, triggerBtn);
             lblAccStatus.ForeColor = UiStyles.Orange;
             lblAccStatus.Text = "正在启动本地回调 (127.0.0.1:1455) 并打开浏览器…";
+            if (loginCancel != null) { try { loginCancel.Dispose(); } catch { } }
             loginCancel = new ManualResetEvent(false);
 
             Thread t = new Thread(delegate()

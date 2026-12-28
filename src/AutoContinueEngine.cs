@@ -312,7 +312,7 @@ namespace CodexQuotaAutopilot
             if (banner != null)
             {
                 Log("步骤2：客户端窗口提示额度已用完（" + banner.Text + "），记录账号 " + Label(current) + " 冷却 " + cfg.ExhaustedCooldownSec + " 秒");
-                cooldown[current.Email.ToLowerInvariant()] = now + cfg.ExhaustedCooldownSec;
+                cooldown[CooldownKey(current)] = now + cfg.ExhaustedCooldownSec;
                 SaveCooldown(cooldown);
                 needSwitch = true;
             }
@@ -348,7 +348,7 @@ namespace CodexQuotaAutopilot
                 if (banner != null)
                 {
                     Log("发送前发现客户端提示额度已用完（" + banner.Text + "），记录冷却");
-                    cooldown[current.Email.ToLowerInvariant()] = NowUnix() + cfg.ExhaustedCooldownSec;
+                    cooldown[CooldownKey(current)] = NowUnix() + cfg.ExhaustedCooldownSec;
                     SaveCooldown(cooldown);
                     needSwitch = true;
                 }
@@ -365,7 +365,7 @@ namespace CodexQuotaAutopilot
                     if (waitResult == "closed") return;
                     if (waitResult == "client")
                     {
-                        cooldown[current.Email.ToLowerInvariant()] = NowUnix() + cfg.ExhaustedCooldownSec;
+                        cooldown[CooldownKey(current)] = NowUnix() + cfg.ExhaustedCooldownSec;
                         SaveCooldown(cooldown);
                         Log("客户端确认额度耗尽：账号 " + Label(current) + " 进入 " + cfg.ExhaustedCooldownSec + " 秒冷却");
                     }
@@ -392,9 +392,8 @@ namespace CodexQuotaAutopilot
                 cooldown = LoadCooldown();
                 long nowTs = NowUnix();
                 AccountData curNow = FindCurrent(accounts);
-                string origEmail = (current.Email ?? "").ToLowerInvariant();
                 long cdEnd;
-                cooldown.TryGetValue(origEmail, out cdEnd);
+                cooldown.TryGetValue(CooldownKey(current), out cdEnd);
 
                 if (curNow != null && IsSameAccount(curNow, current)
                     && !IsAccountUnusableOrExhausted(curNow) && cdEnd <= nowTs)
@@ -767,7 +766,7 @@ namespace CodexQuotaAutopilot
                     lastApiCheck = DateTime.Now;
                     List<AccountData> accs = getAccounts();
                     AccountData cur = FindCurrent(accs);
-                    if (cur != null && string.Equals(cur.Email, current.Email, StringComparison.OrdinalIgnoreCase)
+                    if (cur != null && IsSameAccount(cur, current)
                         && IsAccountExhaustedApi(cur))
                     {
                         Log("API 数据显示账号 " + Label(cur) + " 的 5 小时额度已用完");
@@ -1028,6 +1027,13 @@ namespace CodexQuotaAutopilot
             return IsAccountUnusableOrExhausted(acc);
         }
 
+        internal static string CooldownKey(AccountData acc)
+        {
+            if (acc == null) return "";
+            if (!string.IsNullOrEmpty(acc.AccountId)) return acc.AccountId.ToLowerInvariant();
+            return (acc.Email ?? "").ToLowerInvariant() + "|" + (acc.ChatGptAccountId ?? "").ToLowerInvariant();
+        }
+
         internal static AccountData ChooseNextAccount(List<AccountData> accounts, AccountData current, Dictionary<string, long> cooldown, long nowUnix)
         {
             if (accounts == null) return null;
@@ -1038,7 +1044,11 @@ namespace CodexQuotaAutopilot
                 if (acc == null || string.IsNullOrEmpty(acc.Email)) continue;
                 if (IsSameAccount(acc, current)) continue;
                 long cd;
-                if (cooldown != null && cooldown.TryGetValue(acc.Email.ToLowerInvariant(), out cd) && cd > nowUnix) continue;
+                if (cooldown != null)
+                {
+                    if (cooldown.TryGetValue(CooldownKey(acc), out cd) && cd > nowUnix) continue;
+                    if (string.IsNullOrEmpty(acc.AccountId) && cooldown.TryGetValue(acc.Email.ToLowerInvariant(), out cd) && cd > nowUnix) continue;
+                }
                 if (IsAccountUnusableOrExhausted(acc)) continue;
                 DateTime rt = acc.FiveHour.ResetAt.HasValue ? acc.FiveHour.ResetAt.Value : DateTime.MaxValue;
                 if (best == null || rt < bestReset)
@@ -1082,8 +1092,15 @@ namespace CodexQuotaAutopilot
                 string path = CooldownPath;
                 string tmp = path + ".tmp";
                 File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                if (File.Exists(path))
+                {
+                    try { File.Replace(tmp, path, null, true); }
+                    catch { File.Delete(path); File.Move(tmp, path); }
+                }
+                else
+                {
+                    File.Move(tmp, path);
+                }
             }
             catch { }
         }

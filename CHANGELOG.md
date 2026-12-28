@@ -2,6 +2,20 @@
 
 本项目变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.2.0] - 2026-12-28
+
+### Fixed
+- **消除陈旧快照覆盖与令牌竞态**：`CodexQuotaClient.FetchOne` 更新套餐标签改为 `UpdatePlanOnly`；`CodexOAuthClient.EnsureFreshAccessToken` 改用基于旧 `refresh_token` 的 CAS 原子提交（`CommitRefreshedTokens`）；`SyncFromLiveAuth` 与 `ReplaceAccountTokens` 统一纳入单账号锁与跨进程凭据互斥锁。
+- **消除缺失/相等时间戳下的盲目覆盖**：`SyncLiveAuthPairLocked` 仅在双方均具备有效 `last_refresh` 时间戳时按先后顺序同步或写回，时间缺失或相等但 `refresh_token` 不同时视作歧义并保持双方原样。
+- **强化切号事务安全性**：`ActivateAccount` 增加切换前状态校验（拒绝 `HasRevertedWorkspace` 异常副本）、原 `auth.json` 字节备份、写后回读全字段校验（邮箱、Workspace ID、`access_token`、`refresh_token`）及失败自动回滚。
+- **加固账号库持久化**：`SaveLocked` 改用 `File.Replace` 原子替换并保留 `accounts.dat.bak`；`LoadLocked` 在主文件缺失或损坏时自动从 `.bak` 恢复。
+- **修复多工作区同邮箱冷却与切号并发**：`AutoContinueEngine` 冷却键改为按 `AccountId` 隔离，`WaitUntilExhausted` 改用 `IsSameAccount` 判等；`QuotaForm` 新增 `switchGate` 互斥闸门防止手动与自动切号并发。
+
+### Added
+- **单实例保护与跨进程凭据互斥锁**：防止双开导致并发刷新同一 `refresh_token`；二次启动自动激活已有窗口。
+- **后台跳过 Free 账号联网轮询**：仅在手动点击「刷新」时重新检查 `Free` 账号是否已升级。
+- **15 项严格对抗性模拟测试（`--test-account-ops`）**：内置本地单次使用令牌 Mock OAuth/WHAM 服务器，全隔离沙箱覆盖并发刷新风暴、跨账号串行化、磁盘轮换恢复、歧义时间戳防覆盖、跨工作区劫持拦截、CAS 防陈旧提交、`.bak` 损坏恢复、切号写后校验与回滚以及跨进程重载一致性。
+
 ## [2.1.1] - 2026-12-28
 
 ### Fixed

@@ -53,6 +53,8 @@ namespace CodexQuotaAutopilot
         private readonly CodexAccountStore accountStore;
         private readonly AutoContinueEngine autoEngine;
         private readonly object accountsLock = new object();
+        private readonly object switchGate = new object();
+        private volatile bool switchInProgress;
 
         private List<AccountData> accounts = new List<AccountData>();
         private UsageStats stats = new UsageStats();
@@ -285,33 +287,47 @@ namespace CodexQuotaAutopilot
 
         private string PerformSwitchAndRestart(string accountId, string email, string displayName, Action<string, bool, int> report)
         {
-            string targetKey = !string.IsNullOrEmpty(accountId) ? accountId : email;
-            StoredAccount target = accountStore.FindByIdOrEmail(targetKey);
-            if (target == null) return "本地账号库中未找到：" + displayName;
-            if (target.NeedsReauth) return displayName + " 登录已失效，请在设置中点击「重新登录选中账号」。";
-
-            // 严格安全顺序：先停 Codex -> 再同步刚退出账号令牌 -> 再写入目标 auth.json -> 再重启 Codex
-            if (report != null) report("正在停止 Codex 客户端以安全切换账号…", false, 0);
-            bool wasRunning;
-            string stopErr = DesktopCodex.Stop(out wasRunning);
-            if (stopErr != null)
+            if (!Monitor.TryEnter(switchGate))
             {
-                return "未能停止 Codex 客户端：" + stopErr;
+                return "已有切号任务正在进行，请稍候。";
             }
-
-            accountStore.SyncFromLiveAuth();
-            bool allowRefresh = !CodexAccountStore.IsCcSwitchRunning();
-            string err = accountStore.ActivateAccount(target.AccountId, allowRefresh);
-            if (err != null) return err;
-
-            if (report != null) report("已切换到 " + displayName + "，2 秒后重新启动 Codex…", false, 0);
-            Thread.Sleep(2000);
-            string startErr = DesktopCodex.StartWithRetry();
-            if (startErr != null)
+            switchInProgress = true;
+            accountStore.SetSwitchInProgress(true);
+            try
             {
-                return "已切换到 " + displayName + "，但" + startErr;
+                string targetKey = !string.IsNullOrEmpty(accountId) ? accountId : email;
+                StoredAccount target = accountStore.FindByIdOrEmail(targetKey);
+                if (target == null) return "本地账号库中未找到：" + displayName;
+                if (target.NeedsReauth) return displayName + " 登录已失效，请在设置中点击「重新登录选中账号」。";
+
+                // 严格安全顺序：先停 Codex -> 再在事务锁内同步刚退出账号令牌、刷新并校验写入目标 auth.json -> 再重启 Codex
+                if (report != null) report("正在停止 Codex 客户端以安全切换账号…", false, 0);
+                bool wasRunning;
+                string stopErr = DesktopCodex.Stop(out wasRunning);
+                if (stopErr != null)
+                {
+                    return "未能停止 Codex 客户端：" + stopErr;
+                }
+
+                bool allowRefresh = !CodexAccountStore.IsCcSwitchRunning();
+                string err = accountStore.ActivateAccount(target.AccountId, allowRefresh);
+                if (err != null) return err;
+
+                if (report != null) report("已切换到 " + displayName + "，2 秒后重新启动 Codex…", false, 0);
+                Thread.Sleep(2000);
+                string startErr = DesktopCodex.StartWithRetry();
+                if (startErr != null)
+                {
+                    return "已切换到 " + displayName + "，但" + startErr;
+                }
+                return null;
             }
-            return null;
+            finally
+            {
+                accountStore.SetSwitchInProgress(false);
+                switchInProgress = false;
+                Monitor.Exit(switchGate);
+            }
         }
 
         private bool SwitchAndRestartBlocking(string idOrEmail, string displayName)
@@ -329,7 +345,7 @@ namespace CodexQuotaAutopilot
 
         private void RefreshLocalOnly()
         {
-            if (loading || actionBusy) return;
+            if (loading || actionBusy || switchInProgress) return;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 UsageStats st = CodexSessionStats.ReadToday();
@@ -546,10 +562,11 @@ namespace CodexQuotaAutopilot
             foreach (AccountData acc in list)
             {
                 if (acc == null || string.IsNullOrEmpty(acc.Email)) continue;
+                string keyBase = !string.IsNullOrEmpty(acc.AccountId) ? acc.AccountId.ToLowerInvariant() : acc.Email.ToLowerInvariant();
                 if (acc.FiveHour != null && acc.FiveHour.ResetAt.HasValue && acc.FiveHour.ResetAt.Value > now)
-                    pendingResets[acc.Email.ToLowerInvariant() + "|5h"] = acc.FiveHour.ResetAt.Value;
+                    pendingResets[keyBase + "|5h"] = acc.FiveHour.ResetAt.Value;
                 if (acc.Weekly != null && acc.Weekly.ResetAt.HasValue && acc.Weekly.ResetAt.Value > now)
-                    pendingResets[acc.Email.ToLowerInvariant() + "|7d"] = acc.Weekly.ResetAt.Value;
+                    pendingResets[keyBase + "|7d"] = acc.Weekly.ResetAt.Value;
             }
         }
 
@@ -559,9 +576,26 @@ namespace CodexQuotaAutopilot
             string key0 = due[due.Count - 1];
             DateTime rt0 = dueTimes[dueTimes.Count - 1];
             int sep = key0.LastIndexOf('|');
-            string email = sep > 0 ? key0.Substring(0, sep) : key0;
+            string accKey = sep > 0 ? key0.Substring(0, sep) : key0;
+            string label = accKey;
+            lock (accountsLock)
+            {
+                foreach (AccountData a in accounts)
+                {
+                    if (!string.IsNullOrEmpty(a.AccountId) && string.Equals(a.AccountId, accKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        label = config.DisplayName(a.Email);
+                        break;
+                    }
+                    if (string.Equals(a.Email, accKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        label = config.DisplayName(a.Email);
+                        break;
+                    }
+                }
+            }
             string tierName = key0.EndsWith("|7d", StringComparison.Ordinal) ? "每周" : "5 小时";
-            ShowStatus(config.DisplayName(email) + " · " + tierName + "额度已重置（" + rt0.ToString("HH:mm") + "）", false, 15);
+            ShowStatus(label + " · " + tierName + "额度已重置（" + rt0.ToString("HH:mm") + "）", false, 15);
         }
 
         private void CheckDueResets(DateTime now)
@@ -641,7 +675,7 @@ namespace CodexQuotaAutopilot
 
         private void StartRefresh(bool isManual, bool bypassDebounce = false)
         {
-            if (actionBusy) return;
+            if (actionBusy || switchInProgress) return;
             if (loading)
             {
                 if (bypassDebounce) pendingRefreshAfterAction = true;
@@ -664,7 +698,7 @@ namespace CodexQuotaAutopilot
 
         private void StartSwitch(int idx)
         {
-            if (actionBusy) return;
+            if (actionBusy || switchInProgress) return;
             if (loading)
             {
                 ShowStatus("正在同步数据，请稍后再切换", false, 4);
@@ -1096,6 +1130,12 @@ namespace CodexQuotaAutopilot
         {
             if (e.CloseReason == CloseReason.UserClosing)
             {
+                if (switchInProgress)
+                {
+                    MessageBox.Show(this, "当前正在切换账号，请等待几秒完成后再关闭。", "正在切换账号", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    e.Cancel = true;
+                    return;
+                }
                 using (ConfirmCloseDialog dlg = new ConfirmCloseDialog(autoEngine != null && autoEngine.IsRunning))
                 {
                     if (dlg.ShowDialog(this) != DialogResult.OK)
