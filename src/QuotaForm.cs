@@ -989,9 +989,14 @@ namespace CodexQuotaAutopilot
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            if (autoTimer != null) autoTimer.Stop();
-            if (tickTimer != null) tickTimer.Stop();
+            if (autoTimer != null) { autoTimer.Stop(); autoTimer.Dispose(); autoTimer = null; }
+            if (tickTimer != null) { tickTimer.Stop(); tickTimer.Dispose(); tickTimer = null; }
             autoEngine.Stop();
+            Font[] fonts = new Font[] { fTitle, fEmail, fLabel, fValue, fBoldValue, fSmall, fPill, fButton };
+            foreach (Font f in fonts)
+            {
+                if (f != null) { try { f.Dispose(); } catch { } }
+            }
             base.OnFormClosed(e);
         }
     }

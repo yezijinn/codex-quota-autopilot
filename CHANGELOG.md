@@ -1,0 +1,27 @@
+# Changelog
+
+本项目变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+
+## [2.0.0] - 2026-12-28
+
+### Added
+- 完全独立的单文件 Windows 桌面程序 `CodexQuotaAutopilot.exe`，不再依赖 CC Switch、Python、RapidOCR 或 pyautogui。
+- 直连 OpenAI OAuth (`https://auth.openai.com/oauth/token`) 自动刷新令牌，并并行查询 `https://chatgpt.com/backend-api/wham/usage` 获取实时准确的 5 小时 / 每周额度与重置时间。
+- 内置账号管理对话框：支持浏览器 PKCE 登录（`http://localhost:1455/auth/callback`）、导入当前 `~/.codex/auth.json`、删除账号；凭据使用 Windows DPAPI 加密存储于 `%APPDATA%\CodexQuotaAutopilot\accounts.dat`。
+- 内置离线 WinRT OCR（`Windows.Media.Ocr`，`zh-Hans-CN`）+ Win32 `PrintWindow` 与键鼠模拟，完整集成 4 步自动续跑与自动切号状态机（含 2x 双三次插值放大与中文拆字容错）。
+- 本地今日统计：直接扫描 `~/.codex/sessions/YYYY/MM/DD/*.jsonl` 计算今日消耗 Tokens（亿）、缓存命中率、请求数及人民币估算成本（倍率 `6.68`）。
+- 底部集成实时自动化日志区与倒计时状态栏。
+- 新增 `config.example.json`、`continue.example.txt` 模板、`.gitattributes`、完整 GNU GPL-3.0 `LICENSE` 与 `CHANGELOG.md`。
+
+### Changed
+- 正式更名为 **CodexQuotaAutopilot**，数据目录迁移至 `%APPDATA%\CodexQuotaAutopilot\`（首次启动自动从旧目录迁移）。
+- 切号前先回读同步 `~/.codex/auth.json` 最新令牌，防止丢失 Codex 客户端轮换后的 Refresh Token。
+- 构建脚本 `build.bat` 启用 `/optimize+` 发布优化，签名密码环境变量统一为 `CQA_SIGN_PASSWORD`。
+
+### Fixed
+- 修复从第三方界面抓取导致的 5 小时已用/剩余百分比滞后与重置时间错配问题。
+- 修复 `QuotaForm` 关闭时 `Timer` 与 `Font` GDI 资源未显式释放的问题。
+- 清理源码中硬编码的个人邮箱种子与旧命名残留。
+
+### Removed
+- 移除 UI Automation 读取 CC Switch、`winsqlite3.dll` 读取 `cc-switch.db` 以及 `src/auto_continue/` Python 脚本依赖。

@@ -1092,7 +1092,7 @@ namespace CodexQuotaAutopilot
                     sb.AppendLine("Hit ExhaustedBanner: " + (DetectExhaustedBanner(lines) != null));
                     sb.AppendLine("Hit BusyLine: " + (FindBusyLine(lines) != null));
                     sb.AppendLine("Hit Sidebar(最近): " + (FindSidebarContains(lines, "最近") != null));
-                    sb.AppendLine("Hit Sidebar(高通骁龙推理): " + (FindSidebarContains(lines, "高通骁龙推理") != null));
+                    sb.AppendLine("Hit Sidebar(示例对话项目): " + (FindSidebarContains(lines, "示例对话项目") != null));
                     sb.AppendLine("Hit ComposerAccess: " + (FindComposerAccess(lines) != null));
                     sb.AppendLine("Hit Confirm: " + (FindConfirmButton(lines) != null));
                 }

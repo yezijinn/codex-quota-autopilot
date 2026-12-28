@@ -23,7 +23,7 @@ if not exist "assets\CodexQuotaAutopilot.ico" (
 )
 
 echo [INFO] Compiling standalone CodexQuotaAutopilot.exe ...
-"%CSC%" /nologo /target:winexe /win32icon:assets\CodexQuotaAutopilot.ico /out:CodexQuotaAutopilot.exe ^
+"%CSC%" /nologo /optimize+ /target:winexe /win32icon:assets\CodexQuotaAutopilot.ico /out:CodexQuotaAutopilot.exe ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   /r:System.Xml.dll /r:System.Web.Extensions.dll /r:System.Security.dll ^
   /r:"%FW%\System.Runtime.dll" ^
@@ -43,12 +43,12 @@ if errorlevel 1 (
 
 set "PFX=%APPDATA%\CodexQuotaAutopilot\CodexQuotaAutopilot-signing.pfx"
 set "SIGNTOOL=C:\Program Files (x86)\Windows Kits\10\bin\10.0.19041.0\x64\signtool.exe"
-if exist "%PFX%" if exist "%SIGNTOOL%" if defined CCQW_SIGN_PASSWORD (
+if exist "%PFX%" if exist "%SIGNTOOL%" if defined CQA_SIGN_PASSWORD (
   echo [INFO] Authenticode signing...
-  "%SIGNTOOL%" sign /fd SHA256 /f "%PFX%" /p "%CCQW_SIGN_PASSWORD%" CodexQuotaAutopilot.exe
+  "%SIGNTOOL%" sign /fd SHA256 /f "%PFX%" /p "%CQA_SIGN_PASSWORD%" CodexQuotaAutopilot.exe
   if errorlevel 1 echo [WARN] Signing failed, check certificate password
 ) else (
-  echo [INFO] No local signing cert, signtool or CCQW_SIGN_PASSWORD found, skipping signing
+  echo [INFO] No local signing cert, signtool or CQA_SIGN_PASSWORD found, skipping signing
 )
 
 echo [OK] Build complete: %CD%\CodexQuotaAutopilot.exe

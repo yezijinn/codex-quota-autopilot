@@ -259,7 +259,7 @@ namespace CodexQuotaAutopilot
             {
                 g.Clear(Color.FromArgb(28, 30, 36));
                 g.DrawString("最近", f, fg, 30, 60);
-                g.DrawString("高通骁龙推理", f, fg, 30, 110);
+                g.DrawString("示例对话项目", f, fg, 30, 110);
                 g.DrawString("正在思考", f, fg, 300, 180);
                 g.DrawString("你的使用额度已用完，将于 14:59 重置", f, accent, 200, 440);
                 g.DrawString("帮我批准", f, fg, 40, 540);
