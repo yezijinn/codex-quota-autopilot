@@ -12,13 +12,35 @@ namespace CodexQuotaAutopilot
         private const double CnyPerMillionTokens = 13.40;
         private const double UsdToCnyRate = 6.68;
 
+        private static List<string> CollectAllSessionRoots()
+        {
+            List<string> roots = new List<string>();
+            string defaultSessions = Path.Combine(AppPaths.CodexDir, "sessions");
+            if (Directory.Exists(defaultSessions)) roots.Add(defaultSessions);
+
+            try
+            {
+                string homesRoot = AppPaths.AccountHomesDir;
+                if (Directory.Exists(homesRoot))
+                {
+                    foreach (string homeDir in Directory.GetDirectories(homesRoot))
+                    {
+                        string s = Path.Combine(homeDir, "sessions");
+                        if (Directory.Exists(s)) roots.Add(s);
+                    }
+                }
+            }
+            catch { }
+            return roots;
+        }
+
         public static UsageStats ReadToday()
         {
             UsageStats stats = new UsageStats();
             try
             {
-                string sessionsRoot = Path.Combine(AppPaths.CodexDir, "sessions");
-                if (!Directory.Exists(sessionsRoot))
+                List<string> roots = CollectAllSessionRoots();
+                if (roots.Count == 0)
                 {
                     stats.Ok = true;
                     return stats;
@@ -28,9 +50,12 @@ namespace CodexQuotaAutopilot
                 DateTime todayUtc = DateTime.UtcNow.Date;
                 DateTime yesterdayUtc = todayUtc.AddDays(-1);
                 List<string> dirs = new List<string>();
-                AddDateDir(dirs, sessionsRoot, todayLocal);
-                AddDateDir(dirs, sessionsRoot, todayUtc);
-                AddDateDir(dirs, sessionsRoot, yesterdayUtc);
+                foreach (string root in roots)
+                {
+                    AddDateDir(dirs, root, todayLocal);
+                    AddDateDir(dirs, root, todayUtc);
+                    AddDateDir(dirs, root, yesterdayUtc);
+                }
 
                 HashSet<string> seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 long totalFreshInput = 0;
@@ -73,14 +98,15 @@ namespace CodexQuotaAutopilot
             if (!dirs.Contains(d)) dirs.Add(d);
         }
 
-        public static bool TryReadLatestActiveRateLimits(out TierData fiveHour, out TierData weekly, out string planLabel)
+        public static bool TryReadLatestRateLimitsForHome(string codexHomeDir, out TierData fiveHour, out TierData weekly, out string planLabel)
         {
             fiveHour = null;
             weekly = null;
             planLabel = null;
+            if (string.IsNullOrEmpty(codexHomeDir)) return false;
             try
             {
-                string sessionsRoot = Path.Combine(AppPaths.CodexDir, "sessions");
+                string sessionsRoot = Path.Combine(codexHomeDir, "sessions");
                 if (!Directory.Exists(sessionsRoot)) return false;
 
                 DateTime todayLocal = DateTime.Today;
@@ -150,6 +176,11 @@ namespace CodexQuotaAutopilot
             return false;
         }
 
+        public static bool TryReadLatestActiveRateLimits(out TierData fiveHour, out TierData weekly, out string planLabel)
+        {
+            return TryReadLatestRateLimitsForHome(AppPaths.CodexDir, out fiveHour, out weekly, out planLabel);
+        }
+
         private static string ReadLastRateLimitLine(string path)
         {
             string last = null;
@@ -157,7 +188,6 @@ namespace CodexQuotaAutopilot
             {
                 using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
-                    // 只读取文件末尾最多 512KB，极速且低开销
                     if (fs.Length > 524288)
                     {
                         fs.Seek(-524288, SeekOrigin.End);

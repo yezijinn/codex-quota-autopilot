@@ -27,10 +27,13 @@ namespace CodexQuotaAutopilot
 
         private const int SW_RESTORE = 9;
 
-        private static void Dump(string path)
+        private static void Dump(string path, bool liveNetwork)
         {
             CodexAccountStore store = new CodexAccountStore();
-            ReadResult res = CodexQuotaClient.FetchAll(store, false);
+            WidgetConfig cfg = WidgetConfig.Load();
+            ReadResult res = liveNetwork
+                ? CodexQuotaClient.FetchAll(store, false, cfg.ActiveAccountId)
+                : CodexQuotaClient.ReadLocalSnapshot(store, cfg.ActiveAccountId);
             UsageStats stats = CodexSessionStats.ReadToday();
             StringBuilder sb = new StringBuilder();
             if (!string.IsNullOrEmpty(res.Warning)) sb.AppendLine("WARNING|" + res.Warning);
@@ -60,37 +63,6 @@ namespace CodexQuotaAutopilot
             if (!string.IsNullOrEmpty(stats.Error)) sb.Append("|err=").Append(stats.Error);
             sb.AppendLine();
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
-        }
-
-        private static void ProbeOcr(string path)
-        {
-            string report = AutoContinueEngine.RunProbeReport();
-            File.WriteAllText(path, report, new UTF8Encoding(false));
-        }
-
-        private static void SwitchRestart(string idOrEmail, string logPath)
-        {
-            try
-            {
-                // 严格安全顺序：先停 Codex -> 再在事务锁内同步刚退出账号令牌、校验写入目标 auth.json -> 再重启
-                bool wasRunning;
-                string err = DesktopCodex.Stop(out wasRunning);
-                if (err == null)
-                {
-                    CodexAccountStore store = new CodexAccountStore();
-                    err = store.ActivateAccount(idOrEmail, !CodexAccountStore.IsCcSwitchRunning());
-                    if (err == null)
-                    {
-                        Thread.Sleep(2000);
-                        err = DesktopCodex.StartWithRetry();
-                    }
-                }
-                File.WriteAllText(logPath, err == null ? "OK" : "ERR:" + err, new UTF8Encoding(false));
-            }
-            catch (Exception ex)
-            {
-                File.WriteAllText(logPath, "ERR:" + ex.Message, new UTF8Encoding(false));
-            }
         }
 
         private static string MakeFakeJwt(string email, string ws, string plan, long expUnix)
@@ -397,6 +369,9 @@ namespace CodexQuotaAutopilot
             string origUsageOverride = CodexQuotaClient.UsageEndpointOverride;
             int origGap = CodexOAuthClient.RefreshNetworkGapMs;
             Action<string> origHook = CodexAccountStore.PostWriteTestHook;
+            string origCliOverride = CliAutopilotEngine.TestCliExecutableOverride;
+            string origCliPrefix = CliAutopilotEngine.TestCliExtraPrefixArgs;
+            int origMaxCycles = CliAutopilotEngine.TestMaxCycles;
 
             try
             {
@@ -426,7 +401,8 @@ namespace CodexQuotaAutopilot
                 // 沙箱 store
                 string storeFile = Path.Combine(tempDir, "accounts.dat");
                 string authFile = Path.Combine(tempDir, "auth.json");
-                CodexAccountStore store = new CodexAccountStore(storeFile, authFile);
+                string homesRoot = Path.Combine(tempDir, "homes");
+                CodexAccountStore store = new CodexAccountStore(storeFile, authFile, homesRoot);
 
                 // 2. 浏览器添加账号 & 重复 Upsert 保持 AccountId 不变
                 StoredAccount a1 = new StoredAccount
@@ -481,7 +457,7 @@ namespace CodexQuotaAutopilot
                     delOk && store.Snapshot().Count == 1 && store.FindById("id_biz_01") != null,
                     "delOk=" + delOk + "|remaining=" + store.Snapshot().Count);
 
-                // 6. 自动排除规则 + AccountId 级冷却隔离（同邮箱不同 WS 不串冷却）
+                // 6. 自动排除规则 + AccountId 级冷却隔离
                 DateTime nowDt = DateTime.Now;
                 long nowUx = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
                 AccountData cur = new AccountData { AccountId = "cur", Email = "cur@ex.com", Plan = "Plus", IsCurrent = true, FiveHour = new TierData { HasData = true, Used = 100, Remaining = 0, Exhausted = true } };
@@ -498,7 +474,7 @@ namespace CodexQuotaAutopilot
                     new AccountData { AccountId = "good_late", Email = "gl@ex.com", Plan = "Plus", FiveHour = new TierData { HasData = true, Used = 10, Remaining = 90, ResetAt = nowDt.AddHours(3) } },
                 };
                 Dictionary<string, long> cd = new Dictionary<string, long> { { "same_ws1", nowUx + 600 } };
-                AccountData picked = AutoContinueEngine.ChooseNextAccount(pool, cur, cd, nowUx);
+                AccountData picked = CliAutopilotEngine.ChooseNextAccount(pool, cur, cd, nowUx);
                 Record(sb, ref passed, ref failed, "6_AutoExcludeAndAccountIdCooldown",
                     picked != null && picked.AccountId == "same_ws2",
                     "picked=" + (picked != null ? picked.AccountId : "null"));
@@ -510,36 +486,28 @@ namespace CodexQuotaAutopilot
                     CodexOAuthClient.RefreshNetworkGapMs = 30;
                     mock.ArtificialDelayMs = 120;
 
-                    // 7. 并发刷新风暴（10 线程同时刷新同一账号 -> 仅 1 次 /oauth/token，0 次 reused，auth.json 与兄弟 WS 同步轮换）
+                    // 7. 并发刷新风暴（10 线程同时刷新同一账号 -> 仅 1 次 /oauth/token）
                     string s7Dir = Path.Combine(tempDir, "s7");
                     Directory.CreateDirectory(s7Dir);
-                    CodexAccountStore s7 = new CodexAccountStore(Path.Combine(s7Dir, "accounts.dat"), Path.Combine(s7Dir, "auth.json"));
+                    CodexAccountStore s7 = new CodexAccountStore(Path.Combine(s7Dir, "accounts.dat"), Path.Combine(s7Dir, "auth.json"), Path.Combine(s7Dir, "homes"));
                     mock.ResetCounters();
                     mock.RegisterToken("rt_s7_0", "storm@ex.com", "ws_a", "plus");
                     long expiredExp = 1000;
                     StoredAccount s7a = new StoredAccount
                     {
-                        AccountId = "s7_a",
-                        Email = "storm@ex.com",
-                        ChatGptAccountId = "ws_a",
-                        AccessToken = MakeFakeJwt("storm@ex.com", "ws_a", "plus", expiredExp),
-                        RefreshToken = "rt_s7_0",
+                        AccountId = "s7_a", Email = "storm@ex.com", ChatGptAccountId = "ws_a",
+                        AccessToken = MakeFakeJwt("storm@ex.com", "ws_a", "plus", expiredExp), RefreshToken = "rt_s7_0",
                         IdToken = MakeFakeJwt("storm@ex.com", "ws_a", "plus", expiredExp),
                         TokenExpiresUtcTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(expiredExp).Ticks,
-                        LastRefreshIso = "2026-12-28T01:00:00Z",
-                        Plan = "Plus"
+                        LastRefreshIso = "2026-12-28T01:00:00Z", Plan = "Plus"
                     };
                     StoredAccount s7b = new StoredAccount
                     {
-                        AccountId = "s7_b",
-                        Email = "storm@ex.com",
-                        ChatGptAccountId = "ws_b",
-                        AccessToken = MakeFakeJwt("storm@ex.com", "ws_b", "plus", expiredExp),
-                        RefreshToken = "rt_s7_0",
+                        AccountId = "s7_b", Email = "storm@ex.com", ChatGptAccountId = "ws_b",
+                        AccessToken = MakeFakeJwt("storm@ex.com", "ws_b", "plus", expiredExp), RefreshToken = "rt_s7_0",
                         IdToken = MakeFakeJwt("storm@ex.com", "ws_b", "plus", expiredExp),
                         TokenExpiresUtcTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(expiredExp).Ticks,
-                        LastRefreshIso = "2026-12-28T01:00:00Z",
-                        Plan = "Plus"
+                        LastRefreshIso = "2026-12-28T01:00:00Z", Plan = "Plus"
                     };
                     s7.AddOrUpdateAccount(s7a);
                     s7.AddOrUpdateAccount(s7b);
@@ -566,17 +534,14 @@ namespace CodexQuotaAutopilot
                     StoredAccount s7aAfter = s7.FindById("s7_a");
                     StoredAccount s7bAfter = s7.FindById("s7_b");
                     string live7 = File.ReadAllText(Path.Combine(s7Dir, "auth.json"), Encoding.UTF8);
-                    bool t7 = s7Errors == 0 && mock.TotalRefreshCalls == 1 && mock.ReusedViolations == 0
-                        && s7aAfter.RefreshToken != "rt_s7_0"
-                        && s7bAfter.RefreshToken == s7aAfter.RefreshToken
-                        && live7.Contains(s7aAfter.RefreshToken);
-                    Record(sb, ref passed, ref failed, "7_ConcurrentRefreshStormSingleFlight", t7,
-                        "calls=" + mock.TotalRefreshCalls + "|reused=" + mock.ReusedViolations + "|errs=" + s7Errors + "|siblingSynced=" + (s7bAfter.RefreshToken == s7aAfter.RefreshToken));
+                    Record(sb, ref passed, ref failed, "7_ConcurrentRefreshStormSingleFlight",
+                        s7Errors == 0 && mock.TotalRefreshCalls == 1 && mock.ReusedViolations == 0 && s7aAfter.RefreshToken != "rt_s7_0" && s7bAfter.RefreshToken == s7aAfter.RefreshToken && live7.Contains(s7aAfter.RefreshToken),
+                        "calls=" + mock.TotalRefreshCalls + "|reused=" + mock.ReusedViolations + "|errs=" + s7Errors);
 
-                    // 8. 跨账号全局串行刷新（3 个不同账号并发 -> MaxConcurrentInFlight == 1）
+                    // 8. 跨账号全局串行刷新
                     string s8Dir = Path.Combine(tempDir, "s8");
                     Directory.CreateDirectory(s8Dir);
-                    CodexAccountStore s8 = new CodexAccountStore(Path.Combine(s8Dir, "accounts.dat"), Path.Combine(s8Dir, "auth.json"));
+                    CodexAccountStore s8 = new CodexAccountStore(Path.Combine(s8Dir, "accounts.dat"), Path.Combine(s8Dir, "auth.json"), Path.Combine(s8Dir, "homes"));
                     mock.ResetCounters();
                     for (int i = 1; i <= 3; i++)
                     {
@@ -586,15 +551,11 @@ namespace CodexQuotaAutopilot
                         mock.RegisterToken(rt, em, ws, "plus");
                         s8.AddOrUpdateAccount(new StoredAccount
                         {
-                            AccountId = "s8_" + i,
-                            Email = em,
-                            ChatGptAccountId = ws,
-                            AccessToken = MakeFakeJwt(em, ws, "plus", expiredExp),
-                            RefreshToken = rt,
+                            AccountId = "s8_" + i, Email = em, ChatGptAccountId = ws,
+                            AccessToken = MakeFakeJwt(em, ws, "plus", expiredExp), RefreshToken = rt,
                             IdToken = MakeFakeJwt(em, ws, "plus", expiredExp),
                             TokenExpiresUtcTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(expiredExp).Ticks,
-                            LastRefreshIso = "2026-12-28T01:00:00Z",
-                            Plan = "Plus"
+                            LastRefreshIso = "2026-12-28T01:00:00Z", Plan = "Plus"
                         });
                     }
                     ManualResetEvent g8 = new ManualResetEvent(false);
@@ -616,22 +577,18 @@ namespace CodexQuotaAutopilot
                     foreach (Thread t in t8s) t.Join(10000);
                     Record(sb, ref passed, ref failed, "8_GlobalSerializedCrossAccountRefresh",
                         s8Err == 0 && mock.TotalRefreshCalls == 3 && mock.MaxConcurrentInFlight == 1,
-                        "calls=" + mock.TotalRefreshCalls + "|maxInFlight=" + mock.MaxConcurrentInFlight + "|errs=" + s8Err);
+                        "calls=" + mock.TotalRefreshCalls + "|maxInFlight=" + mock.MaxConcurrentInFlight);
 
-                    // 9. Codex CLI 磁盘轮换恢复（R0 -> R1）
+                    // 9. 磁盘轮换恢复
                     string s9Dir = Path.Combine(tempDir, "s9");
                     Directory.CreateDirectory(s9Dir);
                     string s9Auth = Path.Combine(s9Dir, "auth.json");
-                    CodexAccountStore s9 = new CodexAccountStore(Path.Combine(s9Dir, "accounts.dat"), s9Auth);
+                    CodexAccountStore s9 = new CodexAccountStore(Path.Combine(s9Dir, "accounts.dat"), s9Auth, Path.Combine(s9Dir, "homes"));
                     mock.ResetCounters();
-                    // Subcase A: 磁盘已有新 R1 + 有效 A1 -> 0 次刷新
                     s9.AddOrUpdateAccount(new StoredAccount
                     {
-                        AccountId = "s9_a",
-                        Email = "cli@ex.com",
-                        ChatGptAccountId = "ws_cli",
-                        AccessToken = MakeFakeJwt("cli@ex.com", "ws_cli", "plus", expiredExp),
-                        RefreshToken = "rt_cli_old",
+                        AccountId = "s9_a", Email = "cli@ex.com", ChatGptAccountId = "ws_cli",
+                        AccessToken = MakeFakeJwt("cli@ex.com", "ws_cli", "plus", expiredExp), RefreshToken = "rt_cli_old",
                         IdToken = MakeFakeJwt("cli@ex.com", "ws_cli", "plus", expiredExp),
                         TokenExpiresUtcTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(expiredExp).Ticks,
                         LastRefreshIso = "2026-12-28T01:00:00Z"
@@ -640,72 +597,55 @@ namespace CodexQuotaAutopilot
                     File.WriteAllText(s9Auth, MakeFakeAuthJson("cli@ex.com", "ws_cli", "plus", "rt_cli_new1", validA1, "2026-12-28T02:00:00Z"), new UTF8Encoding(false));
                     string err9a = CodexOAuthClient.EnsureFreshAccessToken(s9, s9.FindById("s9_a"), false, true);
                     bool ok9a = err9a == null && mock.TotalRefreshCalls == 0 && s9.FindById("s9_a").RefreshToken == "rt_cli_new1";
-                    // Subcase B: 旧 token 被服务器拒（R_dead），磁盘有不同且有效 R1（access 过期） -> 恢复刷新一次成功
                     mock.ResetCounters();
                     mock.RegisterToken("rt_cli_new2", "cli@ex.com", "ws_cli", "plus");
                     s9.AddOrUpdateAccount(new StoredAccount
                     {
-                        AccountId = "s9_a",
-                        Email = "cli@ex.com",
-                        ChatGptAccountId = "ws_cli",
-                        AccessToken = MakeFakeJwt("cli@ex.com", "ws_cli", "plus", expiredExp),
-                        RefreshToken = "rt_cli_dead",
+                        AccountId = "s9_a", Email = "cli@ex.com", ChatGptAccountId = "ws_cli",
+                        AccessToken = MakeFakeJwt("cli@ex.com", "ws_cli", "plus", expiredExp), RefreshToken = "rt_cli_dead",
                         IdToken = MakeFakeJwt("cli@ex.com", "ws_cli", "plus", expiredExp),
                         TokenExpiresUtcTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(expiredExp).Ticks,
                         LastRefreshIso = "2026-12-28T03:00:00Z"
                     });
-                    // 故意给磁盘更早时间，迫使走 server reject 后的恢复分支
                     string expA2 = MakeFakeJwt("cli@ex.com", "ws_cli", "plus", expiredExp);
                     File.WriteAllText(s9Auth, MakeFakeAuthJson("cli@ex.com", "ws_cli", "plus", "rt_cli_new2", expA2, "2026-12-28T02:59:00Z"), new UTF8Encoding(false));
                     string err9b = CodexOAuthClient.EnsureFreshAccessToken(s9, s9.FindById("s9_a"), false, true);
                     bool ok9b = err9b == null && !s9.FindById("s9_a").NeedsReauth && s9.FindById("s9_a").RefreshToken != "rt_cli_dead";
-                    Record(sb, ref passed, ref failed, "9_DiskRotationRecoverySingleRetry", ok9a && ok9b,
-                        "subA=" + ok9a + "|subB=" + ok9b + "|err9b=" + err9b);
+                    Record(sb, ref passed, ref failed, "9_DiskRotationRecoverySingleRetry", ok9a && ok9b, "subA=" + ok9a + "|subB=" + ok9b);
 
-                    // 10. 缺失 / 相等 last_refresh 时间戳且 RT 不同 -> 歧义，绝不互相覆盖
+                    // 10. 歧义时间戳防覆盖
                     string s10Dir = Path.Combine(tempDir, "s10");
                     Directory.CreateDirectory(s10Dir);
                     string s10Auth = Path.Combine(s10Dir, "auth.json");
-                    CodexAccountStore s10 = new CodexAccountStore(Path.Combine(s10Dir, "accounts.dat"), s10Auth);
+                    CodexAccountStore s10 = new CodexAccountStore(Path.Combine(s10Dir, "accounts.dat"), s10Auth, Path.Combine(s10Dir, "homes"));
                     s10.AddOrUpdateAccount(new StoredAccount
                     {
-                        AccountId = "s10_a",
-                        Email = "amb@ex.com",
-                        ChatGptAccountId = "ws_amb",
-                        AccessToken = MakeFakeJwt("amb@ex.com", "ws_amb", "plus"),
-                        RefreshToken = "rt_stored",
-                        IdToken = MakeFakeJwt("amb@ex.com", "ws_amb", "plus"),
-                        LastRefreshIso = "2026-12-28T05:00:00Z"
+                        AccountId = "s10_a", Email = "amb@ex.com", ChatGptAccountId = "ws_amb",
+                        AccessToken = MakeFakeJwt("amb@ex.com", "ws_amb", "plus"), RefreshToken = "rt_stored",
+                        IdToken = MakeFakeJwt("amb@ex.com", "ws_amb", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z"
                     });
-                    // 缺失 last_refresh
                     File.WriteAllText(s10Auth, MakeFakeAuthJson("amb@ex.com", "ws_amb", "plus", "rt_live_undated", null, null), new UTF8Encoding(false));
                     s10.SyncFromLiveAuth();
                     bool missOk = s10.FindById("s10_a").RefreshToken == "rt_stored" && File.ReadAllText(s10Auth, Encoding.UTF8).Contains("rt_live_undated");
-                    // 相等 last_refresh
                     File.WriteAllText(s10Auth, MakeFakeAuthJson("amb@ex.com", "ws_amb", "plus", "rt_live_equal", null, "2026-12-28T05:00:00Z"), new UTF8Encoding(false));
                     s10.SyncFromLiveAuth();
                     bool eqOk = s10.FindById("s10_a").RefreshToken == "rt_stored" && File.ReadAllText(s10Auth, Encoding.UTF8).Contains("rt_live_equal");
-                    Record(sb, ref passed, ref failed, "10_AmbiguousTimestampNoClobber", missOk && eqOk,
-                        "missing=" + missOk + "|equal=" + eqOk);
+                    Record(sb, ref passed, ref failed, "10_AmbiguousTimestampNoClobber", missOk && eqOk, "missing=" + missOk + "|equal=" + eqOk);
 
-                    // 11. 跨工作区刷新劫持拦截（ws_biz 刷新返回 ws_free -> 拒写、保留 ws_biz、标记 NeedsReauth）
+                    // 11. 跨工作区刷新劫持拦截
                     string s11Dir = Path.Combine(tempDir, "s11");
                     Directory.CreateDirectory(s11Dir);
-                    CodexAccountStore s11 = new CodexAccountStore(Path.Combine(s11Dir, "accounts.dat"), Path.Combine(s11Dir, "auth.json"));
+                    CodexAccountStore s11 = new CodexAccountStore(Path.Combine(s11Dir, "accounts.dat"), Path.Combine(s11Dir, "auth.json"), Path.Combine(s11Dir, "homes"));
                     mock.ResetCounters();
                     mock.RegisterToken("rt_s11", "hijack@ex.com", "ws_biz", "business");
                     mock.ForceReturnWorkspace = "ws_free";
                     s11.AddOrUpdateAccount(new StoredAccount
                     {
-                        AccountId = "s11_biz",
-                        Email = "hijack@ex.com",
-                        ChatGptAccountId = "ws_biz",
-                        AccessToken = MakeFakeJwt("hijack@ex.com", "ws_biz", "business", expiredExp),
-                        RefreshToken = "rt_s11",
+                        AccountId = "s11_biz", Email = "hijack@ex.com", ChatGptAccountId = "ws_biz",
+                        AccessToken = MakeFakeJwt("hijack@ex.com", "ws_biz", "business", expiredExp), RefreshToken = "rt_s11",
                         IdToken = MakeFakeJwt("hijack@ex.com", "ws_biz", "business", expiredExp),
                         TokenExpiresUtcTicks = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(expiredExp).Ticks,
-                        LastRefreshIso = "2026-12-28T01:00:00Z",
-                        Plan = "Business"
+                        LastRefreshIso = "2026-12-28T01:00:00Z", Plan = "Business"
                     });
                     string err11 = CodexOAuthClient.EnsureFreshAccessToken(s11, s11.FindById("s11_biz"), false, true);
                     mock.ForceReturnWorkspace = null;
@@ -714,19 +654,15 @@ namespace CodexQuotaAutopilot
                         err11 != null && after11.NeedsReauth && after11.ChatGptAccountId == "ws_biz" && s11.Snapshot().Count == 1,
                         "needsReauth=" + after11.NeedsReauth + "|ws=" + after11.ChatGptAccountId);
 
-                    // 12. UpdatePlanOnly & CommitRefreshedTokens CAS 防陈旧快照覆盖
+                    // 12. UpdatePlanOnly & CAS 防陈旧快照覆盖
                     string s12Dir = Path.Combine(tempDir, "s12");
                     Directory.CreateDirectory(s12Dir);
-                    CodexAccountStore s12 = new CodexAccountStore(Path.Combine(s12Dir, "accounts.dat"), Path.Combine(s12Dir, "auth.json"));
+                    CodexAccountStore s12 = new CodexAccountStore(Path.Combine(s12Dir, "accounts.dat"), Path.Combine(s12Dir, "auth.json"), Path.Combine(s12Dir, "homes"));
                     s12.AddOrUpdateAccount(new StoredAccount
                     {
-                        AccountId = "s12_a",
-                        Email = "cas@ex.com",
-                        ChatGptAccountId = "ws_cas",
-                        AccessToken = MakeFakeJwt("cas@ex.com", "ws_cas", "plus"),
-                        RefreshToken = "rt_newer",
-                        IdToken = MakeFakeJwt("cas@ex.com", "ws_cas", "plus"),
-                        Plan = "Plus"
+                        AccountId = "s12_a", Email = "cas@ex.com", ChatGptAccountId = "ws_cas",
+                        AccessToken = MakeFakeJwt("cas@ex.com", "ws_cas", "plus"), RefreshToken = "rt_newer",
+                        IdToken = MakeFakeJwt("cas@ex.com", "ws_cas", "plus"), Plan = "Plus"
                     });
                     s12.UpdatePlanOnly("s12_a", "Pro 200");
                     StoredAccount snap12;
@@ -734,46 +670,30 @@ namespace CodexQuotaAutopilot
                     StoredAccount after12 = s12.FindById("s12_a");
                     Record(sb, ref passed, ref failed, "12_StaleSnapshotUpdatePlanAndCasNoClobber",
                         !casAccepted && after12.Plan == "Pro 200" && after12.RefreshToken == "rt_newer",
-                        "casAccepted=" + casAccepted + "|plan=" + after12.Plan + "|rt=" + after12.RefreshToken);
+                        "casAccepted=" + casAccepted + "|plan=" + after12.Plan);
 
-                    // 13. accounts.dat 主文件损坏时自动从 .bak 恢复
+                    // 13. accounts.dat 损坏自动从 .bak 恢复
                     string s13Dir = Path.Combine(tempDir, "s13");
                     Directory.CreateDirectory(s13Dir);
                     string s13Store = Path.Combine(s13Dir, "accounts.dat");
-                    CodexAccountStore s13 = new CodexAccountStore(s13Store, Path.Combine(s13Dir, "auth.json"));
+                    CodexAccountStore s13 = new CodexAccountStore(s13Store, Path.Combine(s13Dir, "auth.json"), Path.Combine(s13Dir, "homes"));
                     s13.AddOrUpdateAccount(new StoredAccount { AccountId = "s13_1", Email = "bak1@ex.com", ChatGptAccountId = "ws_1", RefreshToken = "rt_1", AccessToken = MakeFakeJwt("bak1@ex.com", "ws_1", "plus") });
                     s13.AddOrUpdateAccount(new StoredAccount { AccountId = "s13_2", Email = "bak2@ex.com", ChatGptAccountId = "ws_2", RefreshToken = "rt_2", AccessToken = MakeFakeJwt("bak2@ex.com", "ws_2", "plus") });
-                    // 破坏主文件
                     File.WriteAllText(s13Store, "CORRUPTED_GARBAGE_BYTES", new UTF8Encoding(false));
-                    CodexAccountStore s13Recover = new CodexAccountStore(s13Store, Path.Combine(s13Dir, "auth.json"));
+                    CodexAccountStore s13Recover = new CodexAccountStore(s13Store, Path.Combine(s13Dir, "auth.json"), Path.Combine(s13Dir, "homes"));
                     List<StoredAccount> recList = s13Recover.Snapshot();
                     Record(sb, ref passed, ref failed, "13_VaultBackupRecoveryOnCorruption",
                         recList.Count == 2 && s13Recover.FindById("s13_1") != null && s13Recover.FindById("s13_2") != null,
                         "recoveredCount=" + recList.Count);
 
-                    // 14. 切号事务（A->B->A 校验 + 写后损坏自动回滚 + reverted-workspace 拒绝）
+                    // 14. 切号事务校验与自动回滚 + reverted-workspace 拒绝
                     string s14Dir = Path.Combine(tempDir, "s14");
                     Directory.CreateDirectory(s14Dir);
                     string s14Auth = Path.Combine(s14Dir, "auth.json");
-                    CodexAccountStore s14 = new CodexAccountStore(Path.Combine(s14Dir, "accounts.dat"), s14Auth);
-                    s14.AddOrUpdateAccount(new StoredAccount
-                    {
-                        AccountId = "sw_a", Email = "a@ex.com", ChatGptAccountId = "ws_a",
-                        AccessToken = MakeFakeJwt("a@ex.com", "ws_a", "plus"), RefreshToken = "rt_sw_a",
-                        IdToken = MakeFakeJwt("a@ex.com", "ws_a", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus"
-                    });
-                    s14.AddOrUpdateAccount(new StoredAccount
-                    {
-                        AccountId = "sw_b", Email = "b@ex.com", ChatGptAccountId = "ws_b",
-                        AccessToken = MakeFakeJwt("b@ex.com", "ws_b", "plus"), RefreshToken = "rt_sw_b",
-                        IdToken = MakeFakeJwt("b@ex.com", "ws_b", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus"
-                    });
-                    s14.AddOrUpdateAccount(new StoredAccount
-                    {
-                        AccountId = "sw_rev", Email = "rev@ex.com", ChatGptAccountId = "ws_expected",
-                        AccessToken = MakeFakeJwt("rev@ex.com", "ws_reverted", "plus"), RefreshToken = "rt_sw_rev",
-                        IdToken = MakeFakeJwt("rev@ex.com", "ws_expected", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus"
-                    });
+                    CodexAccountStore s14 = new CodexAccountStore(Path.Combine(s14Dir, "accounts.dat"), s14Auth, Path.Combine(s14Dir, "homes"));
+                    s14.AddOrUpdateAccount(new StoredAccount { AccountId = "sw_a", Email = "a@ex.com", ChatGptAccountId = "ws_a", AccessToken = MakeFakeJwt("a@ex.com", "ws_a", "plus"), RefreshToken = "rt_sw_a", IdToken = MakeFakeJwt("a@ex.com", "ws_a", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
+                    s14.AddOrUpdateAccount(new StoredAccount { AccountId = "sw_b", Email = "b@ex.com", ChatGptAccountId = "ws_b", AccessToken = MakeFakeJwt("b@ex.com", "ws_b", "plus"), RefreshToken = "rt_sw_b", IdToken = MakeFakeJwt("b@ex.com", "ws_b", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
+                    s14.AddOrUpdateAccount(new StoredAccount { AccountId = "sw_rev", Email = "rev@ex.com", ChatGptAccountId = "ws_expected", AccessToken = MakeFakeJwt("rev@ex.com", "ws_reverted", "plus"), RefreshToken = "rt_sw_rev", IdToken = MakeFakeJwt("rev@ex.com", "ws_expected", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
                     string sw1 = s14.ActivateAccount("sw_a", false);
                     string sw2 = s14.ActivateAccount("sw_b", false);
                     string sw3 = s14.ActivateAccount("sw_a", false);
@@ -783,33 +703,131 @@ namespace CodexQuotaAutopilot
                     CodexAccountStore.PostWriteTestHook = null;
                     string bytesAfterRollback = File.ReadAllText(s14Auth, Encoding.UTF8);
                     string swRevErr = s14.ActivateAccount("sw_rev", false);
-                    bool t14 = sw1 == null && sw2 == null && sw3 == null
-                        && swRollbackErr != null && bytesBeforeRollback == bytesAfterRollback
-                        && swRevErr != null;
-                    Record(sb, ref passed, ref failed, "14_SwitchTransactionVerifyAndRollback", t14,
-                        "aba=" + (sw1 == null && sw2 == null && sw3 == null) + "|rollbackExact=" + (bytesBeforeRollback == bytesAfterRollback) + "|revertedBlocked=" + (swRevErr != null));
+                    Record(sb, ref passed, ref failed, "14_SwitchTransactionVerifyAndRollback",
+                        sw1 == null && sw2 == null && sw3 == null && swRollbackErr != null && bytesBeforeRollback == bytesAfterRollback && swRevErr != null,
+                        "rollbackExact=" + (bytesBeforeRollback == bytesAfterRollback) + "|revertedBlocked=" + (swRevErr != null));
 
-                    // 15. 跨进程/双实例账号库重载一致性
+                    // 15. 跨进程/双实例重载一致性
                     string s15Dir = Path.Combine(tempDir, "s15");
                     Directory.CreateDirectory(s15Dir);
                     string s15Store = Path.Combine(s15Dir, "accounts.dat");
-                    string s15Auth = Path.Combine(s15Dir, "auth.json");
-                    CodexAccountStore inst1 = new CodexAccountStore(s15Store, s15Auth);
-                    CodexAccountStore inst2 = new CodexAccountStore(s15Store, s15Auth);
-                    inst1.AddOrUpdateAccount(new StoredAccount
-                    {
-                        AccountId = "cp_1", Email = "cp@ex.com", ChatGptAccountId = "ws_cp",
-                        AccessToken = MakeFakeJwt("cp@ex.com", "ws_cp", "plus"), RefreshToken = "rt_gen1",
-                        IdToken = MakeFakeJwt("cp@ex.com", "ws_cp", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z"
-                    });
-                    // 确保 NTFS LastWriteTimeUtc 产生变化
+                    CodexAccountStore inst1 = new CodexAccountStore(s15Store, Path.Combine(s15Dir, "auth.json"), Path.Combine(s15Dir, "homes"));
+                    CodexAccountStore inst2 = new CodexAccountStore(s15Store, Path.Combine(s15Dir, "auth.json"), Path.Combine(s15Dir, "homes"));
+                    inst1.AddOrUpdateAccount(new StoredAccount { AccountId = "cp_1", Email = "cp@ex.com", ChatGptAccountId = "ws_cp", AccessToken = MakeFakeJwt("cp@ex.com", "ws_cp", "plus"), RefreshToken = "rt_gen1", IdToken = MakeFakeJwt("cp@ex.com", "ws_cp", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z" });
                     Thread.Sleep(40);
                     StoredAccount snap15;
                     bool inst2Commit = inst2.CommitRefreshedTokens("cp_1", "rt_gen1", MakeFakeJwt("cp@ex.com", "ws_cp", "plus"), "rt_gen2", null, "ws_cp", DateTime.UtcNow.AddHours(1).Ticks, "2026-12-28T06:00:00Z", out snap15);
                     StoredAccount inst1Read = inst1.FindById("cp_1");
                     Record(sb, ref passed, ref failed, "15_CrossProcessStoreReloadCoherence",
                         inst2Commit && inst1Read != null && inst1Read.RefreshToken == "rt_gen2",
-                        "inst2Commit=" + inst2Commit + "|inst1Rt=" + (inst1Read != null ? inst1Read.RefreshToken : "null"));
+                        "inst1Rt=" + (inst1Read != null ? inst1Read.RefreshToken : "null"));
+
+                    // 16. 独立 CODEX_HOME 隔离 & 令牌轮换回读（绝不触碰全局 auth.json）
+                    string s16Dir = Path.Combine(tempDir, "s16");
+                    Directory.CreateDirectory(s16Dir);
+                    string globalAuth16 = Path.Combine(s16Dir, "global_auth.json");
+                    File.WriteAllText(globalAuth16, "DO_NOT_TOUCH_GLOBAL_AUTH", new UTF8Encoding(false));
+                    CodexAccountStore s16 = new CodexAccountStore(Path.Combine(s16Dir, "accounts.dat"), globalAuth16, Path.Combine(s16Dir, "homes"));
+                    s16.AddOrUpdateAccount(new StoredAccount { AccountId = "iso_a", Email = "isoa@ex.com", ChatGptAccountId = "ws_ia", AccessToken = MakeFakeJwt("isoa@ex.com", "ws_ia", "plus"), RefreshToken = "rt_ia_1", IdToken = MakeFakeJwt("isoa@ex.com", "ws_ia", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
+                    s16.AddOrUpdateAccount(new StoredAccount { AccountId = "iso_b", Email = "isob@ex.com", ChatGptAccountId = "ws_ib", AccessToken = MakeFakeJwt("isob@ex.com", "ws_ib", "plus"), RefreshToken = "rt_ib_1", IdToken = MakeFakeJwt("isob@ex.com", "ws_ib", "plus"), LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
+                    string homeA, homeB;
+                    string errHA = s16.EnsureAccountHomeAuth("iso_a", false, out homeA);
+                    string errHB = s16.EnsureAccountHomeAuth("iso_b", false, out homeB);
+                    // 模拟 codex-cli 在 homeA 内轮换了新令牌
+                    File.WriteAllText(Path.Combine(homeA, "auth.json"), MakeFakeAuthJson("isoa@ex.com", "ws_ia", "plus", "rt_ia_2", null, "2026-12-28T06:00:00Z"), new UTF8Encoding(false));
+                    s16.SyncFromHomeAuth("iso_a", homeA);
+                    bool globalUntouched = File.ReadAllText(globalAuth16, Encoding.UTF8) == "DO_NOT_TOUCH_GLOBAL_AUTH";
+                    bool t16 = errHA == null && errHB == null && homeA != homeB && globalUntouched
+                        && s16.FindById("iso_a").RefreshToken == "rt_ia_2"
+                        && s16.FindById("iso_b").RefreshToken == "rt_ib_1";
+                    Record(sb, ref passed, ref failed, "16_IsolatedCodexHomeAuthIsolation", t16,
+                        "distinctHomes=" + (homeA != homeB) + "|globalUntouched=" + globalUntouched + "|syncedRt=" + s16.FindById("iso_a").RefreshToken);
+
+                    // 17. CLI 熔断保护：模拟账号 A 执行 mock CLI 时触发 token_revoked -> 立刻标记 NeedsReauth 并熔断停机，绝不切到账号 B！
+                    string s17Dir = Path.Combine(tempDir, "s17");
+                    Directory.CreateDirectory(s17Dir);
+                    string ran17Flag = Path.Combine(s17Dir, "ran17.flag");
+                    string mockCli17 = Path.Combine(s17Dir, "mock_cli_revoked.cmd");
+                    File.WriteAllText(mockCli17,
+                        "@echo off\r\n" +
+                        "echo RAN>" + "\"" + ran17Flag + "\"\r\n" +
+                        "echo {\"type\":\"thread.started\",\"thread_id\":\"th_rev_01\"}\r\n" +
+                        "echo {\"type\":\"error\",\"message\":\"401 Unauthorized: token_revoked - Encountered invalidated oauth token\"}\r\n" +
+                        "exit /b 1\r\n",
+                        new UTF8Encoding(false));
+                    CodexAccountStore s17 = new CodexAccountStore(Path.Combine(s17Dir, "accounts.dat"), Path.Combine(s17Dir, "global.json"), Path.Combine(s17Dir, "homes"));
+                    long validTicks = DateTime.UtcNow.AddHours(4).Ticks;
+                    s17.AddOrUpdateAccount(new StoredAccount { AccountId = "cb_a", Email = "cba@ex.com", ChatGptAccountId = "ws_cba", AccessToken = MakeFakeJwt("cba@ex.com", "ws_cba", "plus"), RefreshToken = "rt_cba", IdToken = MakeFakeJwt("cba@ex.com", "ws_cba", "plus"), TokenExpiresUtcTicks = validTicks, LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
+                    s17.AddOrUpdateAccount(new StoredAccount { AccountId = "cb_b", Email = "cbb@ex.com", ChatGptAccountId = "ws_cbb", AccessToken = MakeFakeJwt("cbb@ex.com", "ws_cbb", "plus"), RefreshToken = "rt_cbb", IdToken = MakeFakeJwt("cbb@ex.com", "ws_cbb", "plus"), TokenExpiresUtcTicks = validTicks, LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
+                    string active17 = "cb_a";
+                    bool breakerTripped = false;
+                    string cont17 = Path.Combine(s17Dir, "continue.txt");
+                    File.WriteAllText(cont17, "继续", new UTF8Encoding(false));
+                    AutoConfig cfg17 = new AutoConfig { WorkingDir = s17Dir, ContinueFile = cont17, TurnIntervalSec = 1, WaitBeforeSwitchSec = 0 };
+                    CliAutopilotEngine.TestCliExecutableOverride = mockCli17;
+                    CliAutopilotEngine eng17 = new CliAutopilotEngine(
+                        s17,
+                        delegate { return CodexQuotaClient.ReadLocalSnapshot(s17, active17).Accounts; },
+                        delegate { return active17; },
+                        delegate(string id) { active17 = id; },
+                        delegate(bool net) { return CodexQuotaClient.ReadLocalSnapshot(s17, active17).Accounts; },
+                        delegate(string em) { return em; },
+                        null, null,
+                        delegate { breakerTripped = true; },
+                        null,
+                        Path.Combine(s17Dir, "cooldown.json"));
+                    bool contRun17 = eng17.RunOneCycle(cfg17, mockCli17);
+                    bool cliActuallyRan17 = File.Exists(ran17Flag);
+                    bool bHomeNeverCreated = !File.Exists(Path.Combine(s17.GetAccountHomeDir("cb_b"), "auth.json"));
+                    bool t17 = cliActuallyRan17 && !contRun17 && breakerTripped && s17.FindById("cb_a").NeedsReauth && !s17.FindById("cb_b").NeedsReauth && active17 == "cb_a" && bHomeNeverCreated;
+                    Record(sb, ref passed, ref failed, "17_CliCircuitBreakerHaltsOnTokenRevoked", t17,
+                        "cliRan=" + cliActuallyRan17 + "|halted=" + (!contRun17) + "|tripped=" + breakerTripped + "|activeStayedA=" + (active17 == "cb_a") + "|bUntouched=" + bHomeNeverCreated);
+
+                    // 18. CLI 正常 5h 额度耗尽 -> 冷却 A 并切到独立隔离的 B 开新会话完成执行
+                    string s18Dir = Path.Combine(tempDir, "s18");
+                    Directory.CreateDirectory(s18Dir);
+                    string trace18 = Path.Combine(s18Dir, "trace.log");
+                    string mockCli18 = Path.Combine(s18Dir, "mock_cli_quota.cmd");
+                    File.WriteAllText(mockCli18,
+                        "@echo off\r\n" +
+                        "echo HOME=%CODEX_HOME% ARGS=%*>>\"" + trace18 + "\"\r\n" +
+                        "echo %CODEX_HOME% | findstr /i \"qa_a\" >nul\r\n" +
+                        "if %errorlevel%==0 (\r\n" +
+                        "  echo {\"type\":\"error\",\"message\":\"usage limit reached\"}\r\n" +
+                        "  exit /b 1\r\n" +
+                        ")\r\n" +
+                        "echo {\"type\":\"thread.started\",\"thread_id\":\"th_fresh_b\"}\r\n" +
+                        "echo {\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20}}\r\n" +
+                        "exit /b 0\r\n",
+                        new UTF8Encoding(false));
+                    CodexAccountStore s18 = new CodexAccountStore(Path.Combine(s18Dir, "accounts.dat"), Path.Combine(s18Dir, "global.json"), Path.Combine(s18Dir, "homes"));
+                    s18.AddOrUpdateAccount(new StoredAccount { AccountId = "qa_a", Email = "qaa@ex.com", ChatGptAccountId = "ws_qaa", AccessToken = MakeFakeJwt("qaa@ex.com", "ws_qaa", "plus"), RefreshToken = "rt_qaa", IdToken = MakeFakeJwt("qaa@ex.com", "ws_qaa", "plus"), TokenExpiresUtcTicks = validTicks, LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
+                    s18.AddOrUpdateAccount(new StoredAccount { AccountId = "qa_b", Email = "qab@ex.com", ChatGptAccountId = "ws_qab", AccessToken = MakeFakeJwt("qab@ex.com", "ws_qab", "plus"), RefreshToken = "rt_qab", IdToken = MakeFakeJwt("qab@ex.com", "ws_qab", "plus"), TokenExpiresUtcTicks = validTicks, LastRefreshIso = "2026-12-28T05:00:00Z", Plan = "Plus" });
+                    string active18 = "qa_a";
+                    bool breaker18 = false;
+                    string cont18 = Path.Combine(s18Dir, "continue.txt");
+                    File.WriteAllText(cont18, "继续任务", new UTF8Encoding(false));
+                    AutoConfig cfg18 = new AutoConfig { WorkingDir = s18Dir, ContinueFile = cont18, TurnIntervalSec = 1, WaitBeforeSwitchSec = 0, ExhaustedCooldownSec = 600 };
+                    CliAutopilotEngine.TestCliExecutableOverride = mockCli18;
+                    CliAutopilotEngine eng18 = new CliAutopilotEngine(
+                        s18,
+                        delegate { return CodexQuotaClient.ReadLocalSnapshot(s18, active18).Accounts; },
+                        delegate { return active18; },
+                        delegate(string id) { active18 = id; },
+                        delegate(bool net) { return CodexQuotaClient.ReadLocalSnapshot(s18, active18).Accounts; },
+                        delegate(string em) { return em; },
+                        null, null,
+                        delegate { breaker18 = true; },
+                        null,
+                        Path.Combine(s18Dir, "cooldown.json"));
+                    bool c1 = eng18.RunOneCycle(cfg18, mockCli18);
+                    bool switchedToB = active18 == "qa_b";
+                    bool c2 = eng18.RunOneCycle(cfg18, mockCli18);
+                    string traceText = File.Exists(trace18) ? File.ReadAllText(trace18, Encoding.UTF8) : "";
+                    bool bRanInOwnHomeFresh = traceText.Contains("qa_b") && !traceText.Contains("resume");
+                    bool t18 = c1 && c2 && switchedToB && !breaker18 && bRanInOwnHomeFresh && !s18.FindById("qa_a").NeedsReauth;
+                    Record(sb, ref passed, ref failed, "18_CliQuotaExhaustedAutoSwitchesIsolated", t18,
+                        "switchedToB=" + switchedToB + "|bFreshHome=" + bRanInOwnHomeFresh + "|noBreaker=" + (!breaker18));
                 }
             }
             catch (Exception ex)
@@ -823,6 +841,9 @@ namespace CodexQuotaAutopilot
                 CodexQuotaClient.UsageEndpointOverride = origUsageOverride;
                 CodexOAuthClient.RefreshNetworkGapMs = origGap;
                 CodexAccountStore.PostWriteTestHook = origHook;
+                CliAutopilotEngine.TestCliExecutableOverride = origCliOverride;
+                CliAutopilotEngine.TestCliExtraPrefixArgs = origCliPrefix;
+                CliAutopilotEngine.TestMaxCycles = origMaxCycles;
                 try { Directory.Delete(tempDir, true); } catch { }
             }
             sb.AppendLine("SUMMARY|passed=" + passed + "|failed=" + failed);
@@ -836,22 +857,17 @@ namespace CodexQuotaAutopilot
 
             if (args.Length >= 2 && args[0] == "--dump")
             {
-                Dump(args[1]);
+                Dump(args[1], false);
                 return;
             }
-            if (args.Length >= 2 && args[0] == "--probe-ocr")
+            if (args.Length >= 2 && args[0] == "--dump-live")
             {
-                ProbeOcr(args[1]);
+                Dump(args[1], true);
                 return;
             }
             if (args.Length >= 2 && args[0] == "--test-account-ops")
             {
                 RunAccountOpsSelfTest(args[1]);
-                return;
-            }
-            if (args.Length >= 3 && args[0] == "--switch-restart")
-            {
-                SwitchRestart(args[1], args[2]);
                 return;
             }
             if (args.Length >= 1 && args[0] == "--test-sound")

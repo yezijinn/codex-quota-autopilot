@@ -9,32 +9,15 @@ if not exist "%CSC%" (
   exit /b 1
 )
 
-set "WINMD=%WINDIR%\System32\WinMetadata"
-for %%F in (Windows.Foundation.winmd Windows.Media.winmd Windows.Graphics.winmd Windows.Globalization.winmd Windows.Storage.winmd) do (
-  if not exist "%WINMD%\%%F" (
-    echo [ERROR] WinMetadata missing: %WINMD%\%%F
-    exit /b 1
-  )
-)
-
 if not exist "assets\CodexQuotaAutopilot.ico" (
   echo [INFO] Icon missing, generating...
   python "assets\make_icon.py"
 )
 
-echo [INFO] Compiling standalone CodexQuotaAutopilot.exe ...
+echo [INFO] Compiling standalone CodexQuotaAutopilot.exe (Pure CLI Edition) ...
 "%CSC%" /nologo /optimize+ /target:winexe /win32icon:assets\CodexQuotaAutopilot.ico /out:CodexQuotaAutopilot.exe ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   /r:System.Xml.dll /r:System.Web.Extensions.dll /r:System.Security.dll ^
-  /r:"%FW%\System.Runtime.dll" ^
-  /r:"%FW%\System.Threading.Tasks.dll" ^
-  /r:"%FW%\System.Runtime.WindowsRuntime.dll" ^
-  /r:"%FW%\System.Runtime.InteropServices.WindowsRuntime.dll" ^
-  /r:"%WINMD%\Windows.Foundation.winmd" ^
-  /r:"%WINMD%\Windows.Media.winmd" ^
-  /r:"%WINMD%\Windows.Graphics.winmd" ^
-  /r:"%WINMD%\Windows.Globalization.winmd" ^
-  /r:"%WINMD%\Windows.Storage.winmd" ^
   src\*.cs
 if errorlevel 1 (
   echo [ERROR] Compilation failed

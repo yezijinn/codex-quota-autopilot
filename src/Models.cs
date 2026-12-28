@@ -23,6 +23,7 @@ namespace CodexQuotaAutopilot
         public string ChatGptAccountId;
         public string Email;
         public string Plan;
+        public string ProxyUrl;
         public bool IsCurrent;
         public bool NeedsReauth;
         public TierData FiveHour = new TierData();
@@ -42,6 +43,7 @@ namespace CodexQuotaAutopilot
         public string LastRefreshIso { get; set; }
         public long AuthenticatedAtUnix { get; set; }
         public string Plan { get; set; }
+        public string ProxyUrl { get; set; }
         public bool NeedsReauth { get; set; }
         public string ReauthReason { get; set; }
         public long LastAuthFailureUtcTicks { get; set; }
@@ -253,6 +255,40 @@ namespace CodexQuotaAutopilot
             }
         }
 
+        public static string AccountHomesDir
+        {
+            get
+            {
+                string dir = Path.Combine(DataDir, "homes");
+                try { Directory.CreateDirectory(dir); } catch { }
+                return dir;
+            }
+        }
+
+        public static string GetAccountHomeDir(string accountId, string customHomesRoot)
+        {
+            string root = !string.IsNullOrEmpty(customHomesRoot) ? customHomesRoot : AccountHomesDir;
+            string safe = SanitizeDirSegment(accountId);
+            string dir = Path.Combine(root, safe);
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        public static string SanitizeDirSegment(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "default";
+            StringBuilder sb = new StringBuilder(raw.Length);
+            foreach (char c in raw)
+            {
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+                    sb.Append(c);
+                else
+                    sb.Append('_');
+            }
+            string s = sb.ToString();
+            return s.Length > 0 ? s : "default";
+        }
+
         public static string CodexDir
         {
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex"); }
@@ -276,6 +312,7 @@ namespace CodexQuotaAutopilot
         public string SoundFile = "";
         public bool HideEmail = false;
         public bool AutoContinue = false;
+        public string ActiveAccountId = "";
 
         private static string FilePath
         {
@@ -324,6 +361,7 @@ namespace CodexQuotaAutopilot
                         cfg.SoundFile = root.GetAttribute("soundFile") ?? "";
                         cfg.HideEmail = root.GetAttribute("hideEmail") == "1";
                         cfg.AutoContinue = root.GetAttribute("autoContinue") == "1";
+                        cfg.ActiveAccountId = root.GetAttribute("activeAccountId") ?? "";
                         foreach (XmlNode n in root.ChildNodes)
                         {
                             XmlElement el = n as XmlElement;
@@ -355,6 +393,7 @@ namespace CodexQuotaAutopilot
                 root.SetAttribute("soundFile", SoundFile ?? "");
                 root.SetAttribute("hideEmail", HideEmail ? "1" : "0");
                 root.SetAttribute("autoContinue", AutoContinue ? "1" : "0");
+                root.SetAttribute("activeAccountId", ActiveAccountId ?? "");
                 doc.AppendChild(root);
                 foreach (KeyValuePair<string, string> kv in Aliases)
                 {
@@ -379,14 +418,18 @@ namespace CodexQuotaAutopilot
 
     internal sealed class AutoConfig
     {
+        public string WorkingDir = "";
         public string ContinueFile = "continue.txt";
-        public string ConversationKeyword = "Codex";
-        public string CodexProcess = "ChatGPT.exe";
-        public int WaitBeforeSwitchSec = 60;
-        public int WaitAfterSwitchSec = 60;
+        public string CodexCliPath = "";
+        public string Model = "";
+        public string ReasoningEffort = "";
+        public bool FullAccess = true;
+        public bool SkipGitRepoCheck = true;
+        public bool ResumeSameAccountSession = true;
+        public string DefaultProxyUrl = "";
+        public int TurnIntervalSec = 15;
+        public int WaitBeforeSwitchSec = 30;
         public int ExhaustedCooldownSec = 600;
-        public int PollIntervalSec = 5;
-        public int BusyPauseSec = 600;
 
         public string ContinueFilePath
         {
@@ -411,21 +454,7 @@ namespace CodexQuotaAutopilot
                     }
                     else
                     {
-                        string defaultJson =
-                            "// CodexQuotaAutopilot 配置文件\r\n" +
-                            "// 修改保存后，将看板顶部“自动”开关关闭再打开（或重启看板）即可生效。\r\n" +
-                            "// 支持 // 与 /* */ 注释。\r\n" +
-                            "{\r\n" +
-                            "  \"continue_file\": \"continue.txt\",\r\n" +
-                            "  \"conversation_keyword\": \"Codex\",\r\n" +
-                            "  \"codex_process\": \"ChatGPT.exe\",\r\n" +
-                            "  \"wait_before_switch_sec\": 60,\r\n" +
-                            "  \"wait_after_switch_sec\": 60,\r\n" +
-                            "  \"exhausted_cooldown_sec\": 600,\r\n" +
-                            "  \"poll_interval_sec\": 5,\r\n" +
-                            "  \"busy_pause_sec\": 600\r\n" +
-                            "}\r\n";
-                        File.WriteAllText(AppPaths.AutoConfigPath, defaultJson, new UTF8Encoding(false));
+                        new AutoConfig().Save();
                     }
                 }
                 string contPath = Path.Combine(AppPaths.BaseDir, "continue.txt");
@@ -459,27 +488,81 @@ namespace CodexQuotaAutopilot
                 Dictionary<string, object> d = JsonHelper.ParseObject(JsonHelper.StripJsonComments(raw));
                 if (d == null) return cfg;
                 string s;
+                s = JsonHelper.GetString(d, "working_dir");
+                if (s != null) cfg.WorkingDir = s.Trim();
                 s = JsonHelper.GetString(d, "continue_file");
                 if (!string.IsNullOrEmpty(s)) cfg.ContinueFile = s.Trim();
-                s = JsonHelper.GetString(d, "conversation_keyword");
-                if (!string.IsNullOrEmpty(s)) cfg.ConversationKeyword = s.Trim();
-                s = JsonHelper.GetString(d, "codex_process");
-                if (!string.IsNullOrEmpty(s)) cfg.CodexProcess = s.Trim();
+                s = JsonHelper.GetString(d, "codex_cli_path");
+                if (s != null) cfg.CodexCliPath = s.Trim();
+                s = JsonHelper.GetString(d, "model");
+                if (s != null) cfg.Model = s.Trim();
+                s = JsonHelper.GetString(d, "reasoning_effort");
+                if (s != null) cfg.ReasoningEffort = s.Trim();
+                s = JsonHelper.GetString(d, "proxy_url");
+                if (s != null) cfg.DefaultProxyUrl = s.Trim();
+                if (JsonHelper.HasKey(d, "full_access"))
+                    cfg.FullAccess = JsonHelper.GetBool(d, "full_access");
+                if (JsonHelper.HasKey(d, "skip_git_repo_check"))
+                    cfg.SkipGitRepoCheck = JsonHelper.GetBool(d, "skip_git_repo_check");
+                if (JsonHelper.HasKey(d, "resume_same_account_session"))
+                    cfg.ResumeSameAccountSession = JsonHelper.GetBool(d, "resume_same_account_session");
+                if (JsonHelper.HasKey(d, "turn_interval_sec"))
+                    cfg.TurnIntervalSec = Math.Max(3, (int)JsonHelper.GetLong(d, "turn_interval_sec"));
                 if (JsonHelper.HasKey(d, "wait_before_switch_sec"))
                     cfg.WaitBeforeSwitchSec = Math.Max(0, (int)JsonHelper.GetLong(d, "wait_before_switch_sec"));
-                if (JsonHelper.HasKey(d, "wait_after_switch_sec"))
-                    cfg.WaitAfterSwitchSec = Math.Max(0, (int)JsonHelper.GetLong(d, "wait_after_switch_sec"));
                 if (JsonHelper.HasKey(d, "exhausted_cooldown_sec"))
                     cfg.ExhaustedCooldownSec = Math.Max(0, (int)JsonHelper.GetLong(d, "exhausted_cooldown_sec"));
-                if (JsonHelper.HasKey(d, "poll_interval_sec"))
-                    cfg.PollIntervalSec = Math.Max(1, (int)JsonHelper.GetLong(d, "poll_interval_sec"));
-                if (JsonHelper.HasKey(d, "busy_pause_sec"))
-                    cfg.BusyPauseSec = Math.Max(10, (int)JsonHelper.GetLong(d, "busy_pause_sec"));
             }
             catch
             {
             }
             return cfg;
+        }
+
+        private static string EscapeJson(string s)
+        {
+            if (s == null) return "";
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+        }
+
+        public void Save()
+        {
+            try
+            {
+                string json =
+                    "// CodexQuotaAutopilot CLI 配置文件\r\n" +
+                    "// 修改保存后，将看板顶部“自动”开关关闭再打开（或重启）即可生效；支持 // 与 /* */ 注释。\r\n" +
+                    "{\r\n" +
+                    "  // 目标开发项目根目录（通过 codex exec -C 传入）\r\n" +
+                    "  \"working_dir\": \"" + EscapeJson(WorkingDir) + "\",\r\n\r\n" +
+                    "  // 每轮发送给 Codex CLI 的续跑指令文件（实时读取，UTF-8 编码）\r\n" +
+                    "  \"continue_file\": \"" + EscapeJson(ContinueFile) + "\",\r\n\r\n" +
+                    "  // 可选：手动指定 codex.exe 路径；留空自动查找已安装的 codex-cli\r\n" +
+                    "  \"codex_cli_path\": \"" + EscapeJson(CodexCliPath) + "\",\r\n\r\n" +
+                    "  // 可选：指定模型（留空使用 Codex 默认模型）\r\n" +
+                    "  \"model\": \"" + EscapeJson(Model) + "\",\r\n\r\n" +
+                    "  // 可选：思考强度（留空/low/medium/high）\r\n" +
+                    "  \"reasoning_effort\": \"" + EscapeJson(ReasoningEffort) + "\",\r\n\r\n" +
+                    "  // 是否启用无审批完全访问（--dangerously-bypass-approvals-and-sandbox）\r\n" +
+                    "  \"full_access\": " + (FullAccess ? "true" : "false") + ",\r\n\r\n" +
+                    "  // 允许在非 Git 目录中运行（--skip-git-repo-check）\r\n" +
+                    "  \"skip_git_repo_check\": " + (SkipGitRepoCheck ? "true" : "false") + ",\r\n\r\n" +
+                    "  // 同一账号连续多轮时复用本账号自己的会话（切换账号时始终强制开新会话隔离）\r\n" +
+                    "  \"resume_same_account_session\": " + (ResumeSameAccountSession ? "true" : "false") + ",\r\n\r\n" +
+                    "  // 可选：全局默认代理（如 http://127.0.0.1:7890）；单账号可单独覆盖\r\n" +
+                    "  \"proxy_url\": \"" + EscapeJson(DefaultProxyUrl) + "\",\r\n\r\n" +
+                    "  // 每轮正常结束后等待多少秒再发下一轮\r\n" +
+                    "  \"turn_interval_sec\": " + TurnIntervalSec + ",\r\n\r\n" +
+                    "  // 判定 5 小时额度用完后等待多少秒再切换到下一个可用账号\r\n" +
+                    "  \"wait_before_switch_sec\": " + WaitBeforeSwitchSec + ",\r\n\r\n" +
+                    "  // 额度用完后的账号冷却秒数（600 秒 = 10 分钟）\r\n" +
+                    "  \"exhausted_cooldown_sec\": " + ExhaustedCooldownSec + "\r\n" +
+                    "}\r\n";
+                File.WriteAllText(AppPaths.AutoConfigPath, json, new UTF8Encoding(false));
+            }
+            catch
+            {
+            }
         }
 
         public string LoadContinueText(out string info)

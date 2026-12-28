@@ -25,6 +25,7 @@ namespace CodexQuotaAutopilot
 
         private readonly string customStorePath;
         private readonly string customAuthPath;
+        private readonly string customHomesRoot;
 
         public CodexAccountStore()
         {
@@ -36,6 +37,19 @@ namespace CodexQuotaAutopilot
             customStorePath = storePath;
             customAuthPath = authPath;
             InitMutex();
+        }
+
+        public CodexAccountStore(string storePath, string authPath, string homesRoot)
+        {
+            customStorePath = storePath;
+            customAuthPath = authPath;
+            customHomesRoot = homesRoot;
+            InitMutex();
+        }
+
+        public string GetAccountHomeDir(string accountId)
+        {
+            return AppPaths.GetAccountHomeDir(accountId, customHomesRoot);
         }
 
         public bool IsSwitchInProgress
@@ -337,7 +351,7 @@ namespace CodexQuotaAutopilot
                 // 看板刚完成刷新而磁盘 auth.json 仍是旧代：安全写回磁盘，防止 Codex 拿旧 token 触发 refresh_token_reused
                 try { WriteAuthJsonAtomic(existing, AuthPath); } catch { }
             }
-            else if (sameRt && !string.IsNullOrEmpty(live.AccessToken) && live.TokenExpiresUtcTicks > existing.TokenExpiresUtcTicks)
+            else if (!existing.NeedsReauth && sameRt && !string.IsNullOrEmpty(live.AccessToken) && live.TokenExpiresUtcTicks > existing.TokenExpiresUtcTicks)
             {
                 existing.AccessToken = live.AccessToken;
                 existing.TokenExpiresUtcTicks = live.TokenExpiresUtcTicks;
@@ -1130,6 +1144,138 @@ namespace CodexQuotaAutopilot
             }
         }
 
+        public void UpdateAccountProxy(string accountId, string proxyUrl)
+        {
+            if (string.IsNullOrEmpty(accountId)) return;
+            string cleaned = (proxyUrl ?? "").Trim();
+            WithCrossProcessLock(delegate
+            {
+                int idx = accounts.FindIndex(a => string.Equals(a.AccountId, accountId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0) return;
+                accounts[idx].ProxyUrl = cleaned;
+                SaveLocked();
+            });
+        }
+
+        public void SyncFromHomeAuth(string accountId, string homeDir)
+        {
+            if (string.IsNullOrEmpty(accountId) || string.IsNullOrEmpty(homeDir)) return;
+            string homeAuthPath = Path.Combine(homeDir, "auth.json");
+            if (!File.Exists(homeAuthPath)) return;
+
+            object lk = GetRefreshLock(accountId);
+            lock (lk)
+            {
+                WithCrossProcessLock(delegate
+                {
+                    Dictionary<string, object> root = ReadAuthJsonFile(homeAuthPath);
+                    if (root == null) return;
+                    StoredAccount live = ParseAuthJson(root);
+                    if (live == null || string.IsNullOrEmpty(live.Email) || HasRevertedWorkspace(live))
+                        return;
+
+                    int idx = accounts.FindIndex(a => string.Equals(a.AccountId, accountId, StringComparison.OrdinalIgnoreCase));
+                    if (idx < 0) return;
+                    StoredAccount existing = accounts[idx];
+                    if (!MatchesAccount(existing, live.Email, live.ChatGptAccountId)) return;
+
+                    SyncLiveAuthPairLocked(existing, live, false);
+                });
+            }
+        }
+
+        public string EnsureAccountHomeAuth(string accountId, bool allowRefresh, out string homeDir)
+        {
+            homeDir = null;
+            if (string.IsNullOrEmpty(accountId)) return "目标账号 ID 为空。";
+
+            StoredAccount resolved = FindById(accountId);
+            if (resolved == null) return "本地账号库中未找到指定账号。";
+
+            string resolvedHomeDir = GetAccountHomeDir(resolved.AccountId);
+            homeDir = resolvedHomeDir;
+            string homeAuthPath = Path.Combine(resolvedHomeDir, "auth.json");
+
+            // 先回读该账号独立 CODEX_HOME 中的最新轮换令牌
+            SyncFromHomeAuth(resolved.AccountId, resolvedHomeDir);
+
+            object lk = GetRefreshLock(resolved.AccountId);
+            lock (lk)
+            {
+                StoredAccount target = FindById(resolved.AccountId);
+                if (target == null) return "本地账号库中未找到指定账号。";
+                if (target.NeedsReauth) return "该账号登录已失效，请在设置中点击「重新登录选中」。";
+                if (HasRevertedWorkspace(target)) return "该账号的访问令牌与工作区不匹配（异常副本），已阻止使用。";
+
+                DateTime exp = target.TokenExpiresUtcTicks > 0 ? new DateTime(target.TokenExpiresUtcTicks, DateTimeKind.Utc) : DateTime.MinValue;
+                bool needRefresh = string.IsNullOrEmpty(target.AccessToken) || exp <= DateTime.UtcNow.AddMinutes(10);
+                if (needRefresh && allowRefresh)
+                {
+                    string refreshErr = CodexOAuthClient.EnsureFreshAccessToken(this, target, false, true);
+                    target = FindById(resolved.AccountId) ?? target;
+                    if (target.NeedsReauth) return "该账号登录已失效，请在设置中重新登录。";
+                    if (refreshErr != null && string.IsNullOrEmpty(target.AccessToken))
+                        return "无法获取该账号的访问令牌：" + refreshErr;
+                }
+
+                target = FindById(resolved.AccountId) ?? target;
+                if (target.NeedsReauth) return "该账号登录已失效，请在设置中重新登录。";
+                if (HasRevertedWorkspace(target)) return "该账号的访问令牌与工作区不匹配（异常副本），已阻止使用。";
+                if (string.IsNullOrEmpty(target.AccessToken))
+                    return "该账号缺少有效访问令牌，请在设置中重新登录。";
+                if (string.IsNullOrEmpty(target.ChatGptAccountId))
+                {
+                    string ws = ExtractChatGptAccountId(target.IdToken) ?? ExtractChatGptAccountId(target.AccessToken);
+                    if (!string.IsNullOrEmpty(ws)) target.ChatGptAccountId = ws;
+                }
+                if (string.IsNullOrEmpty(target.ChatGptAccountId))
+                    return "该账号缺少 ChatGPT Workspace ID，请在设置中重新登录。";
+
+                return WithCrossProcessLock(delegate
+                {
+                    byte[] backupBytes = null;
+                    try { if (File.Exists(homeAuthPath)) backupBytes = File.ReadAllBytes(homeAuthPath); } catch { }
+                    try
+                    {
+                        WriteAuthJsonAtomic(target, homeAuthPath);
+                        if (PostWriteTestHook != null) PostWriteTestHook(homeAuthPath);
+
+                        Dictionary<string, object> verifyRoot = ReadAuthJsonFile(homeAuthPath);
+                        StoredAccount verified = verifyRoot != null ? ParseAuthJson(verifyRoot) : null;
+                        string mismatch = null;
+                        if (verified == null) mismatch = "写后无法解析独立 auth.json";
+                        else if (!string.Equals(verified.Email, target.Email, StringComparison.OrdinalIgnoreCase)) mismatch = "写后邮箱不匹配";
+                        else if (!string.Equals(verified.ChatGptAccountId, target.ChatGptAccountId, StringComparison.OrdinalIgnoreCase)) mismatch = "写后 Workspace ID 不匹配";
+                        else if (!string.Equals(verified.AccessToken, target.AccessToken, StringComparison.Ordinal)) mismatch = "写后 access_token 不匹配";
+                        else if (!string.Equals(verified.RefreshToken ?? "", target.RefreshToken ?? "", StringComparison.Ordinal)) mismatch = "写后 refresh_token 不匹配";
+
+                        if (mismatch != null)
+                        {
+                            RestoreAuthBackup(homeAuthPath, backupBytes);
+                            return "准备独立凭据校验失败，已自动回滚：" + mismatch;
+                        }
+
+                        // 若该独立 CODEX_HOME 尚未生成精简 config.toml，写入干净配置（不加载桌面端插件）
+                        string cfgPath = Path.Combine(resolvedHomeDir, "config.toml");
+                        if (!File.Exists(cfgPath))
+                        {
+                            try
+                            {
+                                File.WriteAllText(cfgPath, "# CodexQuotaAutopilot isolated CLI home\r\n", new UTF8Encoding(false));
+                            }
+                            catch { }
+                        }
+                        return null;
+                    }
+                    catch (Exception ex)
+                    {
+                        RestoreAuthBackup(homeAuthPath, backupBytes);
+                        return "准备独立凭据失败，已自动回滚：" + ex.Message;
+                    }
+                });
+            }
+        }
+
         private static StoredAccount Clone(StoredAccount a)
         {
             return new StoredAccount
@@ -1144,6 +1290,7 @@ namespace CodexQuotaAutopilot
                 LastRefreshIso = a.LastRefreshIso,
                 AuthenticatedAtUnix = a.AuthenticatedAtUnix,
                 Plan = a.Plan,
+                ProxyUrl = a.ProxyUrl,
                 NeedsReauth = a.NeedsReauth,
                 ReauthReason = a.ReauthReason,
                 LastAuthFailureUtcTicks = a.LastAuthFailureUtcTicks
@@ -1256,7 +1403,7 @@ namespace CodexQuotaAutopilot
         internal static int RefreshNetworkGapMs = 400;
         private const string RedirectUri = "http://localhost:1455/auth/callback";
         private const string Originator = "codex_cli_rs";
-        public const string CliUserAgent = "codex_cli_rs/0.177.3";
+        public const string CliUserAgent = "codex_cli_rs/0.180.0";
         // 跨账号全局串行令牌刷新锁（源自 cc-switch 4.0.64 refresh_with_token_serialized），
         // 杜绝同一 IP 并发调用 /oauth/token 触发风控或频控
         private static readonly object GlobalRefreshNetworkLock = new object();
@@ -1350,9 +1497,10 @@ namespace CodexQuotaAutopilot
                 }
 
                 string usedRefresh = latest.RefreshToken.Trim();
+                string proxyUrl = ResolveEffectiveProxy(latest.ProxyUrl);
                 string body;
                 int status;
-                string err = DoRefreshPost(usedRefresh, out body, out status);
+                string err = DoRefreshPost(usedRefresh, proxyUrl, out body, out status);
                 if (err != null) return err;
 
                 if (status < 200 || status >= 300)
@@ -1373,7 +1521,7 @@ namespace CodexQuotaAutopilot
                                 CopyFields(acc, latest);
                                 return null;
                             }
-                            err = DoRefreshPost(usedRefresh, out body, out status);
+                            err = DoRefreshPost(usedRefresh, proxyUrl, out body, out status);
                             if (err != null) return err;
                             if (status < 200 || status >= 300)
                             {
@@ -1460,7 +1608,34 @@ namespace CodexQuotaAutopilot
             }
         }
 
-        private static string DoRefreshPost(string refreshToken, out string body, out int status)
+        internal static string ResolveEffectiveProxy(string accountProxy)
+        {
+            if (!string.IsNullOrEmpty(accountProxy)) return accountProxy.Trim();
+            try
+            {
+                AutoConfig cfg = AutoConfig.Load();
+                if (cfg != null && !string.IsNullOrEmpty(cfg.DefaultProxyUrl))
+                    return cfg.DefaultProxyUrl.Trim();
+            }
+            catch { }
+            return null;
+        }
+
+        internal static IWebProxy BuildWebProxy(string proxyUrl)
+        {
+            if (string.IsNullOrEmpty(proxyUrl)) return null;
+            try
+            {
+                Uri uri = new Uri(proxyUrl.Trim());
+                return new WebProxy(uri);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string DoRefreshPost(string refreshToken, string proxyUrl, out string body, out int status)
         {
             string form =
                 "grant_type=refresh_token" +
@@ -1470,7 +1645,7 @@ namespace CodexQuotaAutopilot
             string endpoint = !string.IsNullOrEmpty(TokenEndpointOverride) ? TokenEndpointOverride : TokenEndpoint;
             lock (GlobalRefreshNetworkLock)
             {
-                string err = PostForm(endpoint, form, out body, out status);
+                string err = PostForm(endpoint, form, proxyUrl, out body, out status);
                 int gap = RefreshNetworkGapMs;
                 if (gap > 0)
                 {
@@ -1677,7 +1852,7 @@ namespace CodexQuotaAutopilot
 
                 string body;
                 int status;
-                string err = PostForm(TokenEndpoint, form, out body, out status);
+                string err = PostForm(TokenEndpoint, form, ResolveEffectiveProxy(null), out body, out status);
                 if (err != null) { error = err; return null; }
                 if (status < 200 || status >= 300)
                 {
@@ -1722,7 +1897,7 @@ namespace CodexQuotaAutopilot
             }
         }
 
-        private static string PostForm(string url, string formBody, out string body, out int status)
+        private static string PostForm(string url, string formBody, string proxyUrl, out string body, out int status)
         {
             body = "";
             status = 0;
@@ -1736,6 +1911,11 @@ namespace CodexQuotaAutopilot
                 req.Accept = "application/json";
                 req.Timeout = 15000;
                 req.ReadWriteTimeout = 15000;
+                if (string.IsNullOrEmpty(TokenEndpointOverride))
+                {
+                    IWebProxy wp = BuildWebProxy(proxyUrl);
+                    if (wp != null) req.Proxy = wp;
+                }
                 req.ContentLength = data.Length;
                 using (Stream st = req.GetRequestStream())
                 {
@@ -1810,7 +1990,111 @@ namespace CodexQuotaAutopilot
             try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
         }
 
+        public static ReadResult ReadLocalSnapshot(CodexAccountStore store, string activeAccountId)
+        {
+            ReadResult result = new ReadResult();
+            if (CodexAccountStore.IsCcSwitchRunning())
+            {
+                result.Warning = "检测到 CC Switch 正在运行，建议关闭以避免潜在冲突。";
+            }
+
+            List<StoredAccount> stored = store.Snapshot();
+            if (stored.Count == 0)
+            {
+                result.Error = "尚未添加 Codex 账号。请点击右下角「设置」通过浏览器登录或导入账号。";
+                return result;
+            }
+
+            string resolvedActive = ResolveActiveId(stored, activeAccountId);
+            for (int i = 0; i < stored.Count; i++)
+            {
+                StoredAccount acc = stored[i];
+                string key = acc.AccountId ?? acc.Email ?? "";
+                AccountData data = null;
+                lock (StateLock)
+                {
+                    AccountData cached;
+                    if (LastGoodCache.TryGetValue(key, out cached)) data = CloneData(cached);
+                }
+                if (data == null)
+                {
+                    data = new AccountData
+                    {
+                        AccountId = acc.AccountId,
+                        ChatGptAccountId = acc.ChatGptAccountId,
+                        Email = acc.Email,
+                        Plan = acc.Plan,
+                        ProxyUrl = acc.ProxyUrl,
+                        NeedsReauth = acc.NeedsReauth
+                    };
+                }
+                else
+                {
+                    data.Plan = !string.IsNullOrEmpty(acc.Plan) ? acc.Plan : data.Plan;
+                    data.ProxyUrl = acc.ProxyUrl;
+                    data.NeedsReauth = acc.NeedsReauth;
+                }
+
+                data.IsCurrent = !string.IsNullOrEmpty(resolvedActive)
+                    && string.Equals(acc.AccountId, resolvedActive, StringComparison.OrdinalIgnoreCase);
+
+                if (acc.NeedsReauth)
+                {
+                    data.Error = acc.ReauthReason ?? "登录已失效，请在设置中重新登录";
+                }
+                else if (string.Equals((acc.Plan ?? "").Trim(), "Free", StringComparison.OrdinalIgnoreCase))
+                {
+                    data.FiveHour = new TierData { HasData = false, Exhausted = true };
+                    data.Error = "免费账号（无额度）";
+                }
+                else
+                {
+                    // 零网络读取该账号独立 CODEX_HOME 中的最新 rate_limits
+                    TierData fh, wk;
+                    string plan;
+                    string homeDir = store.GetAccountHomeDir(acc.AccountId);
+                    if (CodexSessionStats.TryReadLatestRateLimitsForHome(homeDir, out fh, out wk, out plan))
+                    {
+                        if (fh != null) data.FiveHour = fh;
+                        if (wk != null) data.Weekly = wk;
+                        if (!string.IsNullOrEmpty(plan)) data.Plan = plan;
+                        data.Error = null;
+                        lock (StateLock) { LastGoodCache[key] = CloneData(data); }
+                    }
+                }
+
+                result.Accounts.Add(data);
+                if ((data.FiveHour != null && data.FiveHour.HasData) || (data.Weekly != null && data.Weekly.HasData))
+                    result.HasQuota = true;
+            }
+            return result;
+        }
+
+        private static string ResolveActiveId(List<StoredAccount> stored, string preferredId)
+        {
+            if (stored == null || stored.Count == 0) return "";
+            if (!string.IsNullOrEmpty(preferredId))
+            {
+                foreach (StoredAccount a in stored)
+                {
+                    if (string.Equals(a.AccountId, preferredId, StringComparison.OrdinalIgnoreCase))
+                        return a.AccountId;
+                }
+            }
+            foreach (StoredAccount a in stored)
+            {
+                if (!a.NeedsReauth && !string.Equals((a.Plan ?? "").Trim(), "Free", StringComparison.OrdinalIgnoreCase))
+                    return a.AccountId;
+            }
+            return stored[0].AccountId;
+        }
+
         public static ReadResult FetchAll(CodexAccountStore store, bool isManualRefresh)
+        {
+            return FetchAll(store, isManualRefresh, null);
+        }
+
+        public static ReadResult FetchAll(CodexAccountStore store, bool isManualRefresh, string activeAccountId)
         {
             ReadResult result = new ReadResult();
             bool ccSwitchRunning = CodexAccountStore.IsCcSwitchRunning();
@@ -1822,103 +2106,55 @@ namespace CodexQuotaAutopilot
 
             if (store.IsSwitchInProgress)
             {
-                result.Warning = "正在切换账号，已跳过本轮网络刷新。";
-                List<StoredAccount> snap = store.Snapshot();
-                string wsNow;
-                string liveEm = store.GetCurrentLiveEmail(out wsNow);
-                foreach (StoredAccount acc in snap)
-                {
-                    AccountData cached;
-                    lock (StateLock) { LastGoodCache.TryGetValue(acc.AccountId ?? acc.Email ?? "", out cached); }
-                    AccountData item = cached != null ? CloneData(cached) : new AccountData
-                    {
-                        AccountId = acc.AccountId,
-                        ChatGptAccountId = acc.ChatGptAccountId,
-                        Email = acc.Email,
-                        Plan = acc.Plan,
-                        NeedsReauth = acc.NeedsReauth
-                    };
-                    item.IsCurrent = CodexAccountStore.MatchesAccount(acc, liveEm, wsNow);
-                    result.Accounts.Add(item);
-                }
-                return result;
+                ReadResult local = ReadLocalSnapshot(store, activeAccountId);
+                local.Warning = "正在切换账号，已跳过本轮网络刷新。";
+                return local;
             }
 
-            store.SyncFromLiveAuth();
             List<StoredAccount> stored = store.Snapshot();
             if (stored.Count == 0)
             {
-                result.Error = "尚未添加 Codex 账号。请点击右下角「设置」导入当前登录或浏览器登录。";
+                result.Error = "尚未添加 Codex 账号。请点击右下角「设置」通过浏览器登录或导入账号。";
                 return result;
             }
 
-            string liveWs;
-            string liveEmail = store.GetCurrentLiveEmail(out liveWs);
-            AccountData[] items = new AccountData[stored.Count];
+            string resolvedActive = ResolveActiveId(stored, activeAccountId);
 
-            // 限制最大并发为 2，且账号间错峰 350ms，避免瞬间并发请求触发风控/429
-            SemaphoreSlim gate = new SemaphoreSlim(2, 2);
-            List<Thread> threads = new List<Thread>(stored.Count);
+            // 严格串行单并发查询 + 600ms 错峰，杜绝多账号并发齐步请求触发风控
+            int queried = 0;
             for (int i = 0; i < stored.Count; i++)
             {
-                int idx = i;
                 StoredAccount acc = stored[i];
-                Thread t = new Thread(delegate()
+                bool isCur = !string.IsNullOrEmpty(resolvedActive)
+                    && string.Equals(acc.AccountId, resolvedActive, StringComparison.OrdinalIgnoreCase);
+
+                // 先同步该账号独立 CODEX_HOME 中的最新令牌（如有）
+                store.SyncFromHomeAuth(acc.AccountId, store.GetAccountHomeDir(acc.AccountId));
+                acc = store.FindById(acc.AccountId) ?? acc;
+
+                if (queried > 0 && !acc.NeedsReauth && (isManualRefresh || !string.Equals((acc.Plan ?? "").Trim(), "Free", StringComparison.OrdinalIgnoreCase)))
                 {
-                    gate.Wait();
-                    try
-                    {
-                        if (idx >= 2) Thread.Sleep(350);
-                        bool isCur = CodexAccountStore.MatchesAccount(acc, liveEmail, liveWs);
-                        AccountData data = FetchOne(store, acc, isCur, allowNetworkRefresh, isManualRefresh);
-                        data.IsCurrent = isCur;
-                        items[idx] = data;
-                    }
-                    finally
-                    {
-                        gate.Release();
-                    }
-                });
-                t.IsBackground = true;
-                t.Start();
-                threads.Add(t);
-            }
-
-            foreach (Thread t in threads)
-            {
-                try { t.Join(35000); } catch { }
-            }
-            gate.Dispose();
-
-            // 合并本地会话日志中的最新 rate_limits 给当前活跃账号
-            TierData localFh, localWk;
-            string localPlan;
-            bool hasLocalRl = CodexSessionStats.TryReadLatestActiveRateLimits(out localFh, out localWk, out localPlan);
-
-            for (int i = 0; i < stored.Count; i++)
-            {
-                AccountData data = items[i];
-                if (data == null)
-                {
-                    data = new AccountData
-                    {
-                        AccountId = stored[i].AccountId,
-                        ChatGptAccountId = stored[i].ChatGptAccountId,
-                        Email = stored[i].Email,
-                        Plan = stored[i].Plan,
-                        Error = "查询超时",
-                        IsCurrent = CodexAccountStore.MatchesAccount(stored[i], liveEmail, liveWs)
-                    };
+                    try { Thread.Sleep(600); } catch { }
                 }
-                if (data.IsCurrent && hasLocalRl)
+
+                AccountData data = FetchOne(store, acc, isCur, allowNetworkRefresh, isManualRefresh);
+                data.IsCurrent = isCur;
+                data.ProxyUrl = acc.ProxyUrl;
+                if (!acc.NeedsReauth) queried++;
+
+                // 若本地独立 CODEX_HOME 已有最新 rate_limits 且网络无数据则补充
+                if (!data.NeedsReauth && (data.FiveHour == null || !data.FiveHour.HasData))
                 {
-                    if ((data.FiveHour == null || !data.FiveHour.HasData) && localFh != null)
-                        data.FiveHour = localFh;
-                    if ((data.Weekly == null || !data.Weekly.HasData) && localWk != null)
-                        data.Weekly = localWk;
-                    if (string.IsNullOrEmpty(data.Plan) && !string.IsNullOrEmpty(localPlan))
-                        data.Plan = localPlan;
+                    TierData fh, wk;
+                    string plan;
+                    if (CodexSessionStats.TryReadLatestRateLimitsForHome(store.GetAccountHomeDir(acc.AccountId), out fh, out wk, out plan))
+                    {
+                        if (fh != null) data.FiveHour = fh;
+                        if (wk != null) data.Weekly = wk;
+                        if (string.IsNullOrEmpty(data.Plan) && !string.IsNullOrEmpty(plan)) data.Plan = plan;
+                    }
                 }
+
                 result.Accounts.Add(data);
                 if ((data.FiveHour != null && data.FiveHour.HasData) || (data.Weekly != null && data.Weekly.HasData))
                     result.HasQuota = true;
@@ -1985,13 +2221,14 @@ namespace CodexQuotaAutopilot
 
             string body;
             int status;
-            string reqErr = GetUsage(acc.AccessToken, acc.ChatGptAccountId, out body, out status);
+            string proxyUrl = CodexOAuthClient.ResolveEffectiveProxy(acc.ProxyUrl);
+            string reqErr = GetUsage(acc.AccessToken, acc.ChatGptAccountId, proxyUrl, out body, out status);
             if (status == 401 && allowNetworkRefresh && !string.IsNullOrEmpty(acc.RefreshToken))
             {
                 tokenErr = CodexOAuthClient.EnsureFreshAccessToken(store, acc, true, true);
                 if (tokenErr == null && !acc.NeedsReauth && !string.IsNullOrEmpty(acc.AccessToken))
                 {
-                    reqErr = GetUsage(acc.AccessToken, acc.ChatGptAccountId, out body, out status);
+                    reqErr = GetUsage(acc.AccessToken, acc.ChatGptAccountId, proxyUrl, out body, out status);
                 }
                 else if (acc.NeedsReauth)
                 {
@@ -2103,6 +2340,7 @@ namespace CodexQuotaAutopilot
                 ChatGptAccountId = src.ChatGptAccountId,
                 Email = src.Email,
                 Plan = src.Plan,
+                ProxyUrl = src.ProxyUrl,
                 IsCurrent = src.IsCurrent,
                 NeedsReauth = src.NeedsReauth,
                 Error = src.Error,
@@ -2125,7 +2363,7 @@ namespace CodexQuotaAutopilot
             };
         }
 
-        private static string GetUsage(string accessToken, string accountId, out string body, out int status)
+        private static string GetUsage(string accessToken, string accountId, string proxyUrl, out string body, out int status)
         {
             body = "";
             status = 0;
@@ -2140,9 +2378,15 @@ namespace CodexQuotaAutopilot
                 req.Accept = "application/json";
                 req.Headers["Authorization"] = "Bearer " + accessToken;
                 req.Headers["OpenAI-Beta"] = "codex-1";
+                req.Headers["originator"] = "codex_cli_rs";
                 if (!string.IsNullOrEmpty(accountId))
                 {
                     req.Headers["ChatGPT-Account-Id"] = accountId;
+                }
+                if (string.IsNullOrEmpty(UsageEndpointOverride))
+                {
+                    IWebProxy wp = CodexOAuthClient.BuildWebProxy(proxyUrl);
+                    if (wp != null) req.Proxy = wp;
                 }
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))

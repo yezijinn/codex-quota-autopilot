@@ -2,6 +2,25 @@
 
 本项目变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [3.0.0] - 2026-12-29
+
+### Changed
+- **全面重构为纯 Codex CLI 精简版（彻底告别桌面端与 WinRT OCR）**：
+  - 自动续跑引擎改由 `CliAutopilotEngine` 直接调用原生 `codex exec --json -C <项目目录> -`（通过 UTF-8 标准输入传递 `continue.txt`），不再截屏、不再抢焦点、不再模拟键鼠点击、不再强杀/重启桌面端。
+  - **每账号独立 `CODEX_HOME` 隔离**：每个账号在 `%APPDATA%\CodexQuotaAutopilot\homes\<AccountId>\` 下拥有独立 `auth.json`、`installation_id` 与 `sessions`，绝不覆盖全局 `~/.codex/auth.json`，切换账号时强制新开隔离会话，彻底消除跨账号会话与指纹串号。
+  - **取消后台每 3 分钟全账号齐步联网轮询**：启动与 30 秒本地定时均采用零网络读取（直接读取各独立 `CODEX_HOME/sessions` 与 `~/.codex/sessions` 的最新 `rate_limits` 与今日统计）；联网查询仅在手动点击「刷新」时串行错峰（600ms）执行。
+  - 更新 `User-Agent` 为 `codex_cli_rs/0.180.0` 并补齐 `originator: codex_cli_rs` 请求头；修复 `SyncLiveAuthPairLocked` 在 `NeedsReauth` 状态下回填失效 `AccessToken` 的瑕疵。
+  - 构建脚本 `build.bat` 移除所有 WinRT / WinMD 编译依赖，编译更轻量纯粹。
+
+### Added
+- **`token_revoked` 立即熔断停机保护**：一旦 CLI 返回 `token_revoked` / `401 Unauthorized` / `refresh token was revoked`，立即标记该账号 `NeedsReauth`、告警并**停止自动续跑**，绝不自动切向下一个健康账号造成连环掉号。
+- **单账号独立代理与全局代理支持**：可在设置面板为单个账号或全局配置 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，自动注入 `codex.exe` 子进程与手动额度查询。
+- **一键「终端」按钮**：直接打开已预加载当前账号独立 `CODEX_HOME`、独立代理并自动 `cd` 到目标项目目录的交互式 Codex CLI PowerShell 窗口。
+- 扩展 `--test-account-ops` 至 **18 项全隔离模拟测试**，新增独立 `CODEX_HOME` 隔离验证、CLI `token_revoked` 熔断停机验证与正常 5h 额度耗尽后跨账号独立隔离切换验证。
+
+### Removed
+- 移除 `src/WinRtOcr.cs`、`src/CodexDesktop.cs` 与旧版桌面 OCR `src/AutoContinueEngine.cs`。
+
 ## [2.2.0] - 2026-12-28
 
 ### Fixed

@@ -9,23 +9,9 @@ using System.Windows.Forms;
 
 namespace CodexQuotaAutopilot
 {
-    internal class ActionRequest
-    {
-        public string AccountId;
-        public string Email;
-        public string DisplayName;
-    }
-
-    internal class ActionResult
-    {
-        public bool Ok;
-        public bool Switched;
-        public string Message;
-    }
-
     internal class QuotaForm : Form
     {
-        private const int DefaultWinW = 360;
+        private const int DefaultWinW = 376;
         private const int DefaultWinH = 820;
         private const int TopBarH = 40;
         private const int ListTop = 48;
@@ -51,19 +37,14 @@ namespace CodexQuotaAutopilot
 
         private readonly WidgetConfig config;
         private readonly CodexAccountStore accountStore;
-        private readonly AutoContinueEngine autoEngine;
+        private readonly CliAutopilotEngine autoEngine;
         private readonly object accountsLock = new object();
-        private readonly object switchGate = new object();
-        private volatile bool switchInProgress;
 
         private List<AccountData> accounts = new List<AccountData>();
         private UsageStats stats = new UsageStats();
         private bool loading;
-        private bool actionBusy;
         private bool topMost = true;
         private BackgroundWorker worker;
-        private BackgroundWorker actionWorker;
-        private System.Windows.Forms.Timer autoTimer;
         private System.Windows.Forms.Timer localTimer;
         private System.Windows.Forms.Timer tickTimer;
         private DateTime lastManualRefresh = DateTime.MinValue;
@@ -75,11 +56,11 @@ namespace CodexQuotaAutopilot
         private string transientStatus;
         private bool transientError;
         private DateTime transientUntil = DateTime.MinValue;
-        private string autoStatusText = "自动续跑未运行";
+        private string autoStatusText = "CLI 自动续跑未运行";
 
         private readonly Dictionary<string, DateTime> pendingResets = new Dictionary<string, DateTime>();
-        private bool pendingRefreshAfterAction;
 
+        private Rectangle btnTerm;
         private Rectangle btnAuto;
         private Rectangle btnRefresh;
         private Rectangle btnPin;
@@ -107,7 +88,7 @@ namespace CodexQuotaAutopilot
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ClientSize = new Size(DefaultWinW, DefaultWinH);
-            MinimumSize = new Size(340, 680);
+            MinimumSize = new Size(350, 680);
             BackColor = UiStyles.Bg;
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -139,22 +120,26 @@ namespace CodexQuotaAutopilot
             txtAutoLog.Font = new Font("Consolas", 8f, FontStyle.Regular);
             Controls.Add(txtAutoLog);
 
-            autoEngine = new AutoContinueEngine(
+            autoEngine = new CliAutopilotEngine(
+                accountStore,
                 GetAccountsCopy,
+                GetActiveAccountIdSafe,
+                SetActiveAccountIdSafe,
                 RefreshAccountsBlocking,
-                SwitchAndRestartBlocking,
                 delegate(string email) { return config.DisplayName(email); },
                 AppendAutoLogSafe,
                 SetAutoStatusSafe,
-                GetHandleSafe);
+                OnCircuitBreakerTrippedSafe,
+                RefreshLocalOnly);
 
             UpdateRects();
 
+            // 手动点击「刷新」时才发起串行联网查询，彻底取消后台多号高频齐步轮询
             worker = new BackgroundWorker();
             worker.DoWork += delegate(object s, DoWorkEventArgs e)
             {
                 bool isManual = (e.Argument is bool) && (bool)e.Argument;
-                ReadResult rr = CodexQuotaClient.FetchAll(accountStore, isManual);
+                ReadResult rr = CodexQuotaClient.FetchAll(accountStore, isManual, config.ActiveAccountId);
                 UsageStats st = CodexSessionStats.ReadToday();
                 e.Result = new object[] { rr, st };
             };
@@ -186,52 +171,10 @@ namespace CodexQuotaAutopilot
                         }
                     }
                 }
-                TryPendingRefresh();
                 Invalidate();
             };
 
-            actionWorker = new BackgroundWorker();
-            actionWorker.DoWork += delegate(object s, DoWorkEventArgs e)
-            {
-                ActionRequest req = (ActionRequest)e.Argument;
-                ActionResult res = new ActionResult();
-                string err = PerformSwitchAndRestart(req.AccountId, req.Email, req.DisplayName, ReportStatus);
-                if (err == null)
-                {
-                    res.Ok = true;
-                    res.Switched = true;
-                    res.Message = "已切换到 " + req.DisplayName + "，Codex 客户端已重启";
-                }
-                else
-                {
-                    res.Ok = false;
-                    res.Switched = err.IndexOf("但", StringComparison.Ordinal) >= 0;
-                    res.Message = err;
-                }
-                e.Result = res;
-            };
-            actionWorker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
-            {
-                actionBusy = false;
-                ActionResult res = e.Result as ActionResult;
-                if (res != null)
-                {
-                    ShowStatus(res.Message, !res.Ok, 15);
-                    if (res.Switched)
-                    {
-                        pendingRefreshAfterAction = true;
-                        TryPendingRefresh();
-                    }
-                }
-                Invalidate();
-            };
-
-            // 网络自动刷新改为每 3 分钟一次，大幅降低频控/风控风险
-            autoTimer = new System.Windows.Forms.Timer();
-            autoTimer.Interval = 180000;
-            autoTimer.Tick += delegate { StartRefresh(false); };
-
-            // 每 30 秒仅读取本地 ~/.codex/sessions 更新今日统计与活跃账号最新 rate_limits（零网络请求）
+            // 每 30 秒仅读取本地各账号独立 CODEX_HOME/sessions 与 ~/.codex/sessions（零网络请求）
             localTimer = new System.Windows.Forms.Timer();
             localTimer.Interval = 30000;
             localTimer.Tick += delegate { RefreshLocalOnly(); };
@@ -242,18 +185,12 @@ namespace CodexQuotaAutopilot
 
             Shown += delegate
             {
-                autoTimer.Start();
                 localTimer.Start();
                 tickTimer.Start();
-                StartRefresh(false);
+                // 启动时零网络加载本地账号与隔离 sessions，避免冷启动向 OpenAI 批量请求
+                RefreshLocalOnly();
                 SyncAutoEngine(false);
             };
-        }
-
-        private IntPtr GetHandleSafe()
-        {
-            try { return IsHandleCreated ? Handle : IntPtr.Zero; }
-            catch { return IntPtr.Zero; }
         }
 
         private List<AccountData> GetAccountsCopy()
@@ -264,9 +201,61 @@ namespace CodexQuotaAutopilot
             }
         }
 
-        private List<AccountData> RefreshAccountsBlocking()
+        private string GetActiveAccountIdSafe()
         {
-            ReadResult rr = CodexQuotaClient.FetchAll(accountStore, false);
+            return config.ActiveAccountId;
+        }
+
+        private void SetActiveAccountIdSafe(string accountId)
+        {
+            config.ActiveAccountId = accountId ?? "";
+            config.Save();
+            try
+            {
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        lock (accountsLock)
+                        {
+                            foreach (AccountData a in accounts)
+                            {
+                                a.IsCurrent = !string.IsNullOrEmpty(config.ActiveAccountId)
+                                    && string.Equals(a.AccountId, config.ActiveAccountId, StringComparison.OrdinalIgnoreCase);
+                            }
+                        }
+                        Invalidate();
+                    });
+                }
+            }
+            catch { }
+        }
+
+        private void OnCircuitBreakerTrippedSafe(string message)
+        {
+            try
+            {
+                if (config.SoundEnabled) SoundHelper.Play(config.SoundFile);
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        config.AutoContinue = false;
+                        config.Save();
+                        ShowStatus(message, true, 0);
+                        RefreshLocalOnly();
+                        Invalidate();
+                    });
+                }
+            }
+            catch { }
+        }
+
+        private List<AccountData> RefreshAccountsBlocking(bool useNetwork)
+        {
+            ReadResult rr = useNetwork
+                ? CodexQuotaClient.FetchAll(accountStore, false, config.ActiveAccountId)
+                : CodexQuotaClient.ReadLocalSnapshot(accountStore, config.ActiveAccountId);
             List<AccountData> list = (rr != null && rr.Accounts != null) ? rr.Accounts : GetAccountsCopy();
             try
             {
@@ -285,102 +274,35 @@ namespace CodexQuotaAutopilot
             return list;
         }
 
-        private string PerformSwitchAndRestart(string accountId, string email, string displayName, Action<string, bool, int> report)
-        {
-            if (!Monitor.TryEnter(switchGate))
-            {
-                return "已有切号任务正在进行，请稍候。";
-            }
-            switchInProgress = true;
-            accountStore.SetSwitchInProgress(true);
-            try
-            {
-                string targetKey = !string.IsNullOrEmpty(accountId) ? accountId : email;
-                StoredAccount target = accountStore.FindByIdOrEmail(targetKey);
-                if (target == null) return "本地账号库中未找到：" + displayName;
-                if (target.NeedsReauth) return displayName + " 登录已失效，请在设置中点击「重新登录选中账号」。";
-
-                // 严格安全顺序：先停 Codex -> 再在事务锁内同步刚退出账号令牌、刷新并校验写入目标 auth.json -> 再重启 Codex
-                if (report != null) report("正在停止 Codex 客户端以安全切换账号…", false, 0);
-                bool wasRunning;
-                string stopErr = DesktopCodex.Stop(out wasRunning);
-                if (stopErr != null)
-                {
-                    return "未能停止 Codex 客户端：" + stopErr;
-                }
-
-                bool allowRefresh = !CodexAccountStore.IsCcSwitchRunning();
-                string err = accountStore.ActivateAccount(target.AccountId, allowRefresh);
-                if (err != null) return err;
-
-                if (report != null) report("已切换到 " + displayName + "，2 秒后重新启动 Codex…", false, 0);
-                Thread.Sleep(2000);
-                string startErr = DesktopCodex.StartWithRetry();
-                if (startErr != null)
-                {
-                    return "已切换到 " + displayName + "，但" + startErr;
-                }
-                return null;
-            }
-            finally
-            {
-                accountStore.SetSwitchInProgress(false);
-                switchInProgress = false;
-                Monitor.Exit(switchGate);
-            }
-        }
-
-        private bool SwitchAndRestartBlocking(string idOrEmail, string displayName)
-        {
-            string err = PerformSwitchAndRestart(idOrEmail, idOrEmail, displayName, ReportStatus);
-            if (err == null)
-            {
-                ReportStatus("已切换到 " + displayName + "，Codex 客户端已重启", false, 15);
-                RefreshAccountsBlocking();
-                return true;
-            }
-            ReportStatus(err, true, 15);
-            return false;
-        }
-
         private void RefreshLocalOnly()
         {
-            if (loading || actionBusy || switchInProgress) return;
+            if (loading) return;
             ThreadPool.QueueUserWorkItem(delegate
             {
+                ReadResult rr = CodexQuotaClient.ReadLocalSnapshot(accountStore, config.ActiveAccountId);
                 UsageStats st = CodexSessionStats.ReadToday();
-                TierData fh, wk;
-                string plan;
-                bool hasRl = CodexSessionStats.TryReadLatestActiveRateLimits(out fh, out wk, out plan);
-                bool ccRunning = CodexAccountStore.IsCcSwitchRunning();
                 try
                 {
                     if (!IsHandleCreated || IsDisposed) return;
                     BeginInvoke((MethodInvoker)delegate
                     {
                         if (st != null) stats = st;
-                        if (hasRl)
+                        if (rr != null)
                         {
-                            lock (accountsLock)
+                            conflictWarning = rr.Warning;
+                            if (!string.IsNullOrEmpty(rr.Error) && (rr.Accounts == null || rr.Accounts.Count == 0))
                             {
-                                foreach (AccountData a in accounts)
+                                ApplyAccountSnapshot(new List<AccountData>());
+                                ShowStatus(rr.Error, false, 15);
+                            }
+                            else
+                            {
+                                ApplyAccountSnapshot(rr.Accounts ?? new List<AccountData>());
+                                if (!string.IsNullOrEmpty(rr.Warning))
                                 {
-                                    if (!a.IsCurrent) continue;
-                                    if (fh != null) a.FiveHour = fh;
-                                    if (wk != null) a.Weekly = wk;
-                                    if (!string.IsNullOrEmpty(plan)) a.Plan = plan;
-                                    break;
+                                    ShowStatus(rr.Warning, true, 20);
                                 }
                             }
-                        }
-                        if (ccRunning)
-                        {
-                            conflictWarning = "检测到 CC Switch 正在运行，已暂停自动刷新令牌以防冲突失效，请关闭 CC Switch。";
-                            ShowStatus(conflictWarning, true, 25);
-                        }
-                        else if (!string.IsNullOrEmpty(conflictWarning))
-                        {
-                            conflictWarning = null;
                         }
                         Invalidate();
                     });
@@ -391,6 +313,16 @@ namespace CodexQuotaAutopilot
 
         private void ApplyAccountSnapshot(List<AccountData> list)
         {
+            string curId = null;
+            foreach (AccountData a in list)
+            {
+                if (a != null && a.IsCurrent) { curId = a.AccountId; break; }
+            }
+            if (!string.IsNullOrEmpty(curId) && string.IsNullOrEmpty(config.ActiveAccountId))
+            {
+                config.ActiveAccountId = curId;
+                config.Save();
+            }
             lock (accountsLock)
             {
                 accounts = list;
@@ -425,7 +357,7 @@ namespace CodexQuotaAutopilot
                 if (!IsHandleCreated || IsDisposed) return;
                 BeginInvoke((MethodInvoker)delegate
                 {
-                    autoStatusText = string.IsNullOrEmpty(text) ? "自动续跑未运行" : text;
+                    autoStatusText = string.IsNullOrEmpty(text) ? "CLI 自动续跑未运行" : text;
                     Invalidate(new Rectangle(0, H - LogBlockH, W, 24));
                 });
             }
@@ -457,6 +389,7 @@ namespace CodexQuotaAutopilot
             btnPin = MakeFlatRect("置顶", fButton, btnMin.Left - 5, topCy);
             btnRefresh = MakeFlatRect("刷新", fButton, btnPin.Left - 5, topCy);
             btnAuto = MakeFlatRect("自动", fButton, btnRefresh.Left - 5, topCy);
+            btnTerm = MakeFlatRect("终端", fButton, btnAuto.Left - 5, topCy);
             btnSettings = MakeFlatRect("设置", fButton, w - SideMargin, h - LogBlockH - 14);
 
             if (txtAutoLog != null)
@@ -540,9 +473,9 @@ namespace CodexQuotaAutopilot
             int n = accounts.Count;
             switchRects = new Rectangle[n];
             renameRects = new Rectangle[n];
-            int swW = MeasureTextTight("切换", fSmall).Width;
-            int useW = MeasureTextTight("使用中", fSmall).Width;
-            int swH = MeasureTextTight("切换", fSmall).Height;
+            int swW = MeasureTextTight("选用", fSmall).Width;
+            int useW = MeasureTextTight("当前", fSmall).Width;
+            int swH = MeasureTextTight("选用", fSmall).Height;
             int slotW = Math.Max(swW, useW) + 8;
             int slotH = swH + 4;
             for (int i = 0; i < n; i++)
@@ -640,48 +573,24 @@ namespace CodexQuotaAutopilot
             Invalidate();
         }
 
-        private void ReportStatus(string message, bool error, int seconds)
-        {
-            try
-            {
-                if (IsHandleCreated && !IsDisposed)
-                    BeginInvoke((MethodInvoker)delegate { ShowStatus(message, error, seconds); });
-            }
-            catch { }
-        }
-
         private void SyncAutoEngine(bool fromUser)
         {
             if (config.AutoContinue)
             {
                 autoEngine.Start();
-                if (fromUser) ShowStatus("已开启原生自动续跑/切号", false, 6);
+                if (fromUser) ShowStatus("已开启纯 CLI 自动续跑（独立 CODEX_HOME 隔离）", false, 6);
             }
             else
             {
                 autoEngine.Stop();
-                if (fromUser) ShowStatus("已关闭自动续跑/切号", false, 6);
+                if (fromUser) ShowStatus("已停止 CLI 自动续跑", false, 6);
             }
         }
 
-        private void TryPendingRefresh()
+        private void StartManualRefresh(bool bypassDebounce = false)
         {
-            if (pendingRefreshAfterAction && !loading)
-            {
-                pendingRefreshAfterAction = false;
-                StartRefresh(false);
-            }
-        }
-
-        private void StartRefresh(bool isManual, bool bypassDebounce = false)
-        {
-            if (actionBusy || switchInProgress) return;
-            if (loading)
-            {
-                if (bypassDebounce) pendingRefreshAfterAction = true;
-                return;
-            }
-            if (isManual && !bypassDebounce)
+            if (loading) return;
+            if (!bypassDebounce)
             {
                 double elapsed = (DateTime.Now - lastManualRefresh).TotalSeconds;
                 if (elapsed < 10.0)
@@ -692,23 +601,18 @@ namespace CodexQuotaAutopilot
                 lastManualRefresh = DateTime.Now;
             }
             loading = true;
+            ShowStatus("正在按需串行查询额度（低频防风控）…", false, 0);
             Invalidate();
-            worker.RunWorkerAsync(isManual);
+            worker.RunWorkerAsync(true);
         }
 
-        private void StartSwitch(int idx)
+        private void SelectCliAccount(int idx)
         {
-            if (actionBusy || switchInProgress) return;
-            if (loading)
-            {
-                ShowStatus("正在同步数据，请稍后再切换", false, 4);
-                return;
-            }
             if (idx < 0 || idx >= accounts.Count) return;
             AccountData acc = accounts[idx];
             if (acc.IsCurrent)
             {
-                ShowStatus(config.DisplayName(acc.Email) + " 已是当前使用中账号", false, 4);
+                ShowStatus(config.DisplayName(acc.Email) + " 已是当前 CLI 目标账号", false, 4);
                 return;
             }
             if (acc.NeedsReauth)
@@ -716,10 +620,42 @@ namespace CodexQuotaAutopilot
                 ShowStatus(config.DisplayName(acc.Email) + " 登录已失效，请在设置中重新登录", true, 8);
                 return;
             }
-            actionBusy = true;
-            string display = config.DisplayName(acc.Email);
-            ShowStatus("正在切换至 " + display + "…", false, 0);
-            actionWorker.RunWorkerAsync(new ActionRequest { AccountId = acc.AccountId, Email = acc.Email, DisplayName = display });
+            SetActiveAccountIdSafe(acc.AccountId);
+            ShowStatus("已选定 CLI 账号：" + config.DisplayName(acc.Email) + "（独立隔离，未改动桌面端）", false, 8);
+        }
+
+        private void OpenCliTerminal()
+        {
+            StoredAccount target = accountStore.FindById(config.ActiveAccountId);
+            if (target == null)
+            {
+                List<StoredAccount> all = accountStore.Snapshot();
+                foreach (StoredAccount a in all)
+                {
+                    if (!a.NeedsReauth && !string.Equals((a.Plan ?? "").Trim(), "Free", StringComparison.OrdinalIgnoreCase))
+                    {
+                        target = a;
+                        break;
+                    }
+                }
+            }
+            if (target == null)
+            {
+                ShowStatus("没有可用的健康账号，请先在设置中添加或重新登录。", true, 8);
+                return;
+            }
+            AutoConfig ac = AutoConfig.Load();
+            string err;
+            string homeDir = CliAutopilotEngine.LaunchInteractiveTerminal(accountStore, target, ac, out err);
+            if (err != null)
+            {
+                ShowStatus(err, true, 10);
+            }
+            else
+            {
+                ShowStatus("已启动独立 CLI 终端：" + config.DisplayName(target.Email), false, 8);
+                AppendAutoLogSafe("[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] 已打开交互式 CLI 终端 [" + config.DisplayName(target.Email) + "] CODEX_HOME=" + homeDir);
+            }
         }
 
         private void OpenRename(int idx)
@@ -752,11 +688,11 @@ namespace CodexQuotaAutopilot
                     config.AutoContinue = dlg.AutoContinue;
                     config.Save();
                     SyncAutoEngine(false);
-                    ShowStatus("设置已保存", false, 6);
+                    ShowStatus("设置与 CLI 配置已保存", false, 6);
                 }
                 if (dlg.AccountsChanged)
                 {
-                    StartRefresh(true, true);
+                    RefreshLocalOnly();
                 }
                 Invalidate();
             }
@@ -790,9 +726,10 @@ namespace CodexQuotaAutopilot
         private void DrawTopBar(Graphics g)
         {
             using (SolidBrush dot = new SolidBrush(UiStyles.Accent))
-                g.FillEllipse(dot, 16, TopBarH / 2 - 4, 8, 8);
-            TextRenderer.DrawText(g, "Codex", fTitle, new Rectangle(30, 0, 120, TopBarH), UiStyles.TextMain, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                g.FillEllipse(dot, 14, TopBarH / 2 - 4, 8, 8);
+            TextRenderer.DrawText(g, "Codex CLI", fTitle, new Rectangle(28, 0, 110, TopBarH), UiStyles.TextMain, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
 
+            DrawFlatButton(g, btnTerm, "终端", false);
             DrawFlatButton(g, btnAuto, "自动", config.AutoContinue);
             DrawFlatButton(g, btnRefresh, "刷新", loading);
             DrawFlatButton(g, btnPin, "置顶", topMost);
@@ -850,7 +787,7 @@ namespace CodexQuotaAutopilot
             }
             else
             {
-                valText = "加载中…";
+                valText = "本地待刷新（点右上角刷新）";
                 color = UiStyles.TextMuted;
             }
 
@@ -866,7 +803,7 @@ namespace CodexQuotaAutopilot
 
         private void DrawSwitchCell(Graphics g, Rectangle r, bool current, bool hover)
         {
-            string text = current ? "使用中" : "切换";
+            string text = current ? "当前" : "选用";
             if (current)
             {
                 TextRenderer.DrawText(g, text, fSmall, r, UiStyles.Green, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
@@ -883,7 +820,7 @@ namespace CodexQuotaAutopilot
         {
             if (accounts.Count == 0)
             {
-                string msg = !string.IsNullOrEmpty(transientStatus) ? transientStatus : "正在直接查询 OpenAI 官方额度…";
+                string msg = !string.IsNullOrEmpty(transientStatus) ? transientStatus : "尚未添加账号，请点击右下角「设置」登录或导入。";
                 using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 using (SolidBrush main = new SolidBrush(transientError ? UiStyles.Red : UiStyles.TextMuted))
                     g.DrawString(msg, fValue, main, new RectangleF(SideMargin, ListTop, W - SideMargin * 2, 120), sf);
@@ -920,6 +857,8 @@ namespace CodexQuotaAutopilot
                 }
 
                 string plan = string.IsNullOrEmpty(acc.Plan) ? "" : acc.Plan;
+                if (!string.IsNullOrEmpty(acc.ProxyUrl))
+                    plan = plan.Length > 0 ? (plan + "·代理") : "代理";
                 int planLeft = sw.X - 8;
                 if (plan.Length > 0)
                 {
@@ -960,7 +899,7 @@ namespace CodexQuotaAutopilot
                 DrawSwitchCell(g, sw, acc.IsCurrent, hoverSwitchIndex == i);
                 string fhErr = !string.IsNullOrEmpty(acc.Error)
                     ? acc.Error
-                    : (AutoContinueEngine.IsFreePlan(acc) ? "免费账号（无额度）" : null);
+                    : (CliAutopilotEngine.IsFreePlan(acc) ? "免费账号（无额度）" : null);
                 DrawTierRow(g, SideMargin, row1Y, "5 小时", acc.FiveHour, fhErr);
                 DrawTierRow(g, SideMargin, row2Y, "每周", acc.Weekly, null);
             }
@@ -1027,7 +966,7 @@ namespace CodexQuotaAutopilot
             using (Pen sep = new Pen(Color.FromArgb(28, 34, 48), 1f))
                 g.DrawLine(sep, 0, logSepY, W, logSepY);
 
-            string logTitle = "自动化日志 · " + autoStatusText;
+            string logTitle = "CLI 日志 · " + autoStatusText;
             Color titleColor = autoEngine.IsRunning ? UiStyles.Orange : UiStyles.TextMuted;
             using (SolidBrush sb = new SolidBrush(titleColor))
             using (StringFormat sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap, LineAlignment = StringAlignment.Center })
@@ -1036,6 +975,7 @@ namespace CodexQuotaAutopilot
 
         private string HitButton(Point p)
         {
+            if (btnTerm.Contains(p)) return "终端";
             if (btnAuto.Contains(p)) return "自动";
             if (btnRefresh.Contains(p)) return "刷新";
             if (btnPin.Contains(p)) return "置顶";
@@ -1096,6 +1036,7 @@ namespace CodexQuotaAutopilot
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
             string hb = HitButton(e.Location);
+            if (hb == "终端") { OpenCliTerminal(); return; }
             if (hb == "自动")
             {
                 config.AutoContinue = !config.AutoContinue;
@@ -1104,13 +1045,13 @@ namespace CodexQuotaAutopilot
                 Invalidate();
                 return;
             }
-            if (hb == "刷新") { StartRefresh(true); return; }
+            if (hb == "刷新") { StartManualRefresh(false); return; }
             if (hb == "置顶") { topMost = !topMost; TopMost = topMost; Invalidate(); return; }
             if (hb == "—") { WindowState = FormWindowState.Minimized; return; }
             if (hb == "×") { Close(); return; }
             if (hb == "设置") { OpenSettings(); return; }
             int si = HitSwitch(e.Location);
-            if (si >= 0) { StartSwitch(si); return; }
+            if (si >= 0) { SelectCliAccount(si); return; }
             int hi = HitRename(e.Location);
             if (hi >= 0) { OpenRename(hi); return; }
             if (e.Y <= TopBarH)
@@ -1130,12 +1071,6 @@ namespace CodexQuotaAutopilot
         {
             if (e.CloseReason == CloseReason.UserClosing)
             {
-                if (switchInProgress)
-                {
-                    MessageBox.Show(this, "当前正在切换账号，请等待几秒完成后再关闭。", "正在切换账号", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    e.Cancel = true;
-                    return;
-                }
                 using (ConfirmCloseDialog dlg = new ConfirmCloseDialog(autoEngine != null && autoEngine.IsRunning))
                 {
                     if (dlg.ShowDialog(this) != DialogResult.OK)
@@ -1150,7 +1085,6 @@ namespace CodexQuotaAutopilot
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            if (autoTimer != null) { autoTimer.Stop(); autoTimer.Dispose(); autoTimer = null; }
             if (localTimer != null) { localTimer.Stop(); localTimer.Dispose(); localTimer = null; }
             if (tickTimer != null) { tickTimer.Stop(); tickTimer.Dispose(); tickTimer = null; }
             autoEngine.Stop();
