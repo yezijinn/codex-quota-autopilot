@@ -2,6 +2,15 @@
 
 本项目变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.0.1] - 2026-12-28
+
+### Changed
+- 今日统计第一项文案精简为「今天消耗」（保留中文单位「亿」，数字无千位逗号），成本改为固定按 **每百万 Token 折合人民币 ¥13.40** 计价（`CostUsd` 按固定倍率 `6.68` 折算）。
+- 精简 `CodexSessionStats.cs`，移除不再使用的分模型/分档位估算表。
+
+### Added
+- 程序关闭时弹出暗色确认弹框（`确定关闭` / `取消`），自动续跑运行中时额外提示停止风险。
+
 ## [2.0.0] - 2026-12-28
 
 ### Added

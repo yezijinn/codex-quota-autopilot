@@ -848,14 +848,14 @@ namespace CodexQuotaAutopilot
             using (Pen sep = new Pen(Color.FromArgb(28, 34, 48), 1f))
                 g.DrawLine(sep, 0, statsSepY, W, statsSepY);
 
-            string[] labels = new string[] { "今天消耗 Tokens", "缓存命中率", "总请求数", "总成本" };
+            string[] labels = new string[] { "今天消耗", "缓存命中率", "总请求数", "总成本" };
             string[] values = new string[4];
             if (stats.Ok)
             {
                 values[0] = FormatTokensYi(stats.RealTokens);
                 values[1] = stats.Requests > 0 ? FormatHitRate(stats.CacheHitRate) : "0%";
                 values[2] = stats.Requests.ToString("0", CultureInfo.InvariantCulture);
-                values[3] = Math.Round(stats.CostUsd * 6.68, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture) + "元";
+                values[3] = Math.Round(stats.CostCny, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture) + "元";
             }
             else
             {
@@ -985,6 +985,22 @@ namespace CodexQuotaAutopilot
         {
             base.OnMouseUp(e);
             dragging = false;
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (e.CloseReason == CloseReason.UserClosing)
+            {
+                using (ConfirmCloseDialog dlg = new ConfirmCloseDialog(autoEngine != null && autoEngine.IsRunning))
+                {
+                    if (dlg.ShowDialog(this) != DialogResult.OK)
+                    {
+                        e.Cancel = true;
+                        return;
+                    }
+                }
+            }
+            base.OnFormClosing(e);
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)

@@ -40,7 +40,7 @@ namespace CodexQuotaAutopilot
               .Append("|tokens=").Append(stats.RealTokens)
               .Append("|cacheHit=").Append((stats.CacheHitRate * 100).ToString("0.0", CultureInfo.InvariantCulture)).Append("%")
               .Append("|costUsd=").Append(stats.CostUsd.ToString("0.00", CultureInfo.InvariantCulture))
-              .Append("|costCny=").Append(Math.Round(stats.CostUsd * 6.68, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture));
+              .Append("|costCny=").Append(Math.Round(stats.CostCny, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture));
             if (!string.IsNullOrEmpty(stats.Error)) sb.Append("|err=").Append(stats.Error);
             sb.AppendLine();
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));

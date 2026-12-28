@@ -55,6 +55,7 @@ namespace CodexQuotaAutopilot
         public bool Ok;
         public long Requests;
         public double CostUsd;
+        public double CostCny;
         public long RealTokens;
         public double CacheHitRate;
         public string Error;

@@ -8,24 +8,9 @@ namespace CodexQuotaAutopilot
 {
     internal static class CodexSessionStats
     {
-        private struct ModelPrice
-        {
-            public double Input;
-            public double Output;
-            public double CacheRead;
-            public double CacheWrite;
-
-            public ModelPrice(double input, double output, double cacheRead, double cacheWrite)
-            {
-                Input = input;
-                Output = output;
-                CacheRead = cacheRead;
-                CacheWrite = cacheWrite;
-            }
-        }
-
-        private static readonly DateTime UltrafastPromoEndUtc = new DateTime(2027, 3, 1, 8, 0, 0, DateTimeKind.Utc);
-        private const long LongContextThreshold = 272000;
+        // 固定折算规则：每百万 Token 折合人民币 ¥13.40，美元按固定倍率 6.68 换算
+        private const double CnyPerMillionTokens = 13.40;
+        private const double UsdToCnyRate = 6.68;
 
         public static UsageStats ReadToday()
         {
@@ -53,7 +38,6 @@ namespace CodexQuotaAutopilot
                 long totalCacheWrite = 0;
                 long totalOutput = 0;
                 long requests = 0;
-                double costUsd = 0.0;
 
                 foreach (string dir in dirs)
                 {
@@ -64,13 +48,14 @@ namespace CodexQuotaAutopilot
                     foreach (string file in files)
                     {
                         if (!seenFiles.Add(file)) continue;
-                        ScanFile(file, todayLocal, ref totalFreshInput, ref totalCachedInput, ref totalCacheWrite, ref totalOutput, ref requests, ref costUsd);
+                        ScanFile(file, todayLocal, ref totalFreshInput, ref totalCachedInput, ref totalCacheWrite, ref totalOutput, ref requests);
                     }
                 }
 
                 stats.Requests = requests;
-                stats.CostUsd = costUsd;
                 stats.RealTokens = totalFreshInput + totalCachedInput + totalCacheWrite + totalOutput;
+                stats.CostCny = (stats.RealTokens / 1000000.0) * CnyPerMillionTokens;
+                stats.CostUsd = stats.CostCny / UsdToCnyRate;
                 long cacheable = totalFreshInput + totalCachedInput + totalCacheWrite;
                 stats.CacheHitRate = cacheable > 0 ? (double)totalCachedInput / (double)cacheable : 0.0;
                 stats.Ok = true;
@@ -95,11 +80,8 @@ namespace CodexQuotaAutopilot
             ref long totalCachedInput,
             ref long totalCacheWrite,
             ref long totalOutput,
-            ref long requests,
-            ref double costUsd)
+            ref long requests)
         {
-            string currentModel = "gpt-6.1-sol";
-            string currentTier = "standard";
             bool hasPrev = false;
             long prevInput = 0, prevCached = 0, prevWrite = 0, prevOutput = 0;
 
@@ -111,34 +93,11 @@ namespace CodexQuotaAutopilot
                     string line;
                     while ((line = sr.ReadLine()) != null)
                     {
-                        if (line.Length == 0) continue;
-                        bool isTurnCtx = line.IndexOf("\"turn_context\"", StringComparison.Ordinal) >= 0;
-                        bool isSettings = line.IndexOf("\"thread_settings_applied\"", StringComparison.Ordinal) >= 0;
-                        bool isTokenCount = line.IndexOf("\"token_count\"", StringComparison.Ordinal) >= 0;
-                        if (!isTurnCtx && !isSettings && !isTokenCount) continue;
+                        if (line.Length == 0 || line.IndexOf("\"token_count\"", StringComparison.Ordinal) < 0) continue;
 
                         Dictionary<string, object> obj = JsonHelper.ParseObject(line);
                         if (obj == null) continue;
                         Dictionary<string, object> payload = JsonHelper.GetDict(obj, "payload");
-                        if (payload == null) continue;
-
-                        if (isTurnCtx || isSettings)
-                        {
-                            string model = JsonHelper.GetString(payload, "model");
-                            if (!string.IsNullOrEmpty(model)) currentModel = model;
-                            if (payload.ContainsKey("service_tier"))
-                            {
-                                string st = JsonHelper.GetString(payload, "service_tier");
-                                currentTier = NormalizeTier(st);
-                            }
-                            else if (isSettings)
-                            {
-                                currentTier = "standard";
-                            }
-                            continue;
-                        }
-
-                        if (!isTokenCount) continue;
                         Dictionary<string, object> info = JsonHelper.GetDict(payload, "info");
                         if (info == null) continue;
 
@@ -202,93 +161,12 @@ namespace CodexQuotaAutopilot
                         totalCacheWrite += dWrite;
                         totalOutput += dOutput;
                         requests++;
-                        costUsd += EstimateCost(currentModel, currentTier, eventUtc, dInput, fresh, dCached, dWrite, dOutput);
                     }
                 }
             }
             catch
             {
             }
-        }
-
-        private static string NormalizeTier(string tier)
-        {
-            if (string.IsNullOrEmpty(tier)) return "standard";
-            string t = tier.Trim().ToLowerInvariant();
-            if (t == "priority" || t == "fast") return "fast";
-            if (t == "ultrafast") return "ultrafast";
-            return "standard";
-        }
-
-        private static string NormalizeModelId(string model)
-        {
-            if (string.IsNullOrEmpty(model)) return "";
-            string m = model.Trim().ToLowerInvariant();
-            int slash = m.LastIndexOf('/');
-            if (slash >= 0 && slash + 1 < m.Length) m = m.Substring(slash + 1);
-            int at = m.IndexOf('@');
-            if (at > 0) m = m.Substring(0, at);
-            if (m.Length > 11 && m[m.Length - 11] == '-' && char.IsDigit(m[m.Length - 10]))
-            {
-                m = m.Substring(0, m.Length - 11);
-            }
-            return m;
-        }
-
-        private static ModelPrice LookupPrice(string normModel, out bool supportsTiers)
-        {
-            supportsTiers = true;
-            switch (normModel)
-            {
-                case "gpt-6.3-astra":
-                case "gpt-6.2-astra":
-                case "gpt-6-astra":
-                    return new ModelPrice(8.0, 40.0, 0.4, 10.0);
-                case "gpt-6.2-sol":
-                case "gpt-6.1-sol":
-                case "gpt-6-sol":
-                    return new ModelPrice(2.0, 10.0, 0.1, 2.5);
-                case "gpt-6.1-terra":
-                    return new ModelPrice(1.0, 5.0, 0.05, 1.25);
-                case "gpt-6-luna":
-                    return new ModelPrice(0.1, 0.5, 0.01, 0.125);
-                default:
-                    supportsTiers = false;
-                    if (normModel.Contains("mini")) return new ModelPrice(0.25, 2.0, 0.025, 0.0);
-                    if (normModel.Contains("pro")) return new ModelPrice(5.0, 20.0, 0.5, 0.0);
-                    return new ModelPrice(2.0, 10.0, 0.1, 2.5);
-            }
-        }
-
-        private static double EstimateCost(string model, string tier, DateTime eventUtc, long totalInput, long fresh, long cached, long cacheWrite, long output)
-        {
-            string norm = NormalizeModelId(model);
-            bool supportsTiers;
-            ModelPrice p = LookupPrice(norm, out supportsTiers);
-
-            if (supportsTiers && totalInput > LongContextThreshold)
-            {
-                p.Input *= 2.0;
-                p.Output *= 1.5;
-                p.CacheRead *= 2.0;
-                p.CacheWrite *= 2.0;
-            }
-
-            double mult = 1.0;
-            if (supportsTiers)
-            {
-                if (tier == "fast") mult = 2.0;
-                else if (tier == "ultrafast")
-                {
-                    if ((norm == "gpt-6.2-astra" || norm == "gpt-6.2-sol") && eventUtc < UltrafastPromoEndUtc)
-                        mult = 3.0;
-                    else if (norm == "gpt-6.2-astra" || norm == "gpt-6.2-sol" || norm == "gpt-6.1-sol" || norm == "gpt-6-astra")
-                        mult = 6.0;
-                }
-            }
-
-            double usd = (fresh * p.Input + cached * p.CacheRead + cacheWrite * p.CacheWrite + output * p.Output) / 1000000.0;
-            return usd * mult;
         }
     }
 }

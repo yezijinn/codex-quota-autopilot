@@ -409,4 +409,57 @@ namespace CodexQuotaAutopilot
             }
         }
     }
+
+    internal class ConfirmCloseDialog : Form
+    {
+        public ConfirmCloseDialog(bool autoRunning)
+        {
+            Text = "确认关闭";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(340, 134);
+            BackColor = UiStyles.Bg;
+            ForeColor = UiStyles.TextMain;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            KeyPreview = true;
+
+            Label lbl = new Label();
+            lbl.Text = autoRunning
+                ? "确定要关闭 CodexQuotaAutopilot 吗？\n关闭后自动续跑也将随之停止。"
+                : "确定要关闭 CodexQuotaAutopilot 吗？";
+            lbl.AutoSize = false;
+            lbl.SetBounds(20, 20, 300, 48);
+            lbl.ForeColor = UiStyles.TextMain;
+            lbl.TextAlign = ContentAlignment.MiddleLeft;
+            Controls.Add(lbl);
+
+            Button btnClose = UiStyles.MakeButton("确定关闭", 126, 84, 96, 32);
+            btnClose.FlatAppearance.BorderColor = UiStyles.Red;
+            btnClose.FlatAppearance.MouseOverBackColor = Color.FromArgb(68, 30, 34);
+            btnClose.ForeColor = UiStyles.Red;
+            Button btnCancel = UiStyles.MakeButton("取消", 232, 84, 88, 32);
+            Controls.Add(btnClose);
+            Controls.Add(btnCancel);
+
+            CancelButton = btnCancel;
+            btnClose.Click += delegate { DialogResult = DialogResult.OK; Close(); };
+            btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode == Keys.Escape)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                DialogResult = DialogResult.Cancel;
+                Close();
+            }
+        }
+    }
 }
